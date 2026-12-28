@@ -26,6 +26,7 @@
 #include "qemu/int128.h"
 #include "crypto/clmul.h"
 #include "vec_internal.h"
+#include "vec_hardfloat.h"
 
 /*
  * Data for expanding active predicate bits to bytes, for byte elements.
@@ -1299,10 +1300,14 @@ DO_2OP(gvec_frsqrte_d, helper_rsqrte_f64, float64)
 DO_2OP(gvec_vrintx_h, float16_round_to_int, float16)
 DO_2OP(gvec_vrintx_s, float32_round_to_int, float32)
 
-DO_2OP(gvec_sitos, helper_vfp_sitos, int32_t)
-DO_2OP(gvec_uitos, helper_vfp_uitos, uint32_t)
-DO_2OP(gvec_tosizs, helper_vfp_tosizs, float32)
-DO_2OP(gvec_touizs, helper_vfp_touizs, float32)
+DO_2OP_HARD(gvec_sitos, helper_vfp_sitos, int32_t, hard_sitof, true,
+            vec_noflush)
+DO_2OP_HARD(gvec_uitos, helper_vfp_uitos, uint32_t, hard_uitof, true,
+            vec_noflush)
+DO_2OP_HARD(gvec_tosizs, helper_vfp_tosizs, float32, hard_ftosi_rz, true,
+            vec_flush)
+DO_2OP_HARD(gvec_touizs, helper_vfp_touizs, float32, hard_ftoui_rz, true,
+            vec_flush)
 DO_2OP(gvec_sstoh, int16_to_float16, int16_t)
 DO_2OP(gvec_ustoh, uint16_to_float16, uint16_t)
 DO_2OP(gvec_tosszh, vfp_tosszh, float16)
@@ -1325,7 +1330,8 @@ DO_2OP(gvec_touszh, vfp_touszh, float16)
     WRAP_CMP0_##DIRN(FN, CMPOP, float32)                \
     WRAP_CMP0_##DIRN(FN, CMPOP, float64)                \
     DO_2OP(gvec_f##FN##0_h, float16_##FN##0, float16)   \
-    DO_2OP(gvec_f##FN##0_s, float32_##FN##0, float32)   \
+    DO_2OP_HARD(gvec_f##FN##0_s, float32_##FN##0, float32, \
+                hard_##FN##0, false, vec_flush)         \
     DO_2OP(gvec_f##FN##0_d, float64_##FN##0, float64)
 
 DO_2OP_CMP0(cgt, cgt, FWD)
@@ -1458,19 +1464,19 @@ static float32 float32_rsqrts_nf(float32 op1, float32 op2, float_status *stat)
 
 DO_3OP(gvec_fadd_b16, bfloat16_add, float16)
 DO_3OP(gvec_fadd_h, float16_add, float16)
-DO_3OP(gvec_fadd_s, float32_add, float32)
+DO_3OP_HARD(gvec_fadd_s, float32_add, float32, hard_add, true)
 DO_3OP(gvec_fadd_d, float64_add, float64)
 DO_3OP(gvec_bfadd, bfloat16_add, bfloat16)
 
 DO_3OP(gvec_fsub_b16, bfloat16_sub, float16)
 DO_3OP(gvec_fsub_h, float16_sub, float16)
-DO_3OP(gvec_fsub_s, float32_sub, float32)
+DO_3OP_HARD(gvec_fsub_s, float32_sub, float32, hard_sub, true)
 DO_3OP(gvec_fsub_d, float64_sub, float64)
 DO_3OP(gvec_bfsub, bfloat16_sub, bfloat16)
 
 DO_3OP(gvec_fmul_b16, bfloat16_mul, float16)
 DO_3OP(gvec_fmul_h, float16_mul, float16)
-DO_3OP(gvec_fmul_s, float32_mul, float32)
+DO_3OP_HARD(gvec_fmul_s, float32_mul, float32, hard_mul, true)
 DO_3OP(gvec_fmul_d, float64_mul, float64)
 
 DO_3OP(gvec_ftsmul_h, float16_ftsmul, float16)
@@ -1478,7 +1484,7 @@ DO_3OP(gvec_ftsmul_s, float32_ftsmul, float32)
 DO_3OP(gvec_ftsmul_d, float64_ftsmul, float64)
 
 DO_3OP(gvec_fabd_h, float16_abd, float16)
-DO_3OP(gvec_fabd_s, float32_abd, float32)
+DO_3OP_HARD(gvec_fabd_s, float32_abd, float32, hard_abd, true)
 DO_3OP(gvec_fabd_d, float64_abd, float64)
 
 DO_3OP(gvec_ah_fabd_h, float16_ah_abd, float16)
@@ -1486,46 +1492,46 @@ DO_3OP(gvec_ah_fabd_s, float32_ah_abd, float32)
 DO_3OP(gvec_ah_fabd_d, float64_ah_abd, float64)
 
 DO_3OP(gvec_fceq_h, float16_ceq, float16)
-DO_3OP(gvec_fceq_s, float32_ceq, float32)
+DO_3OP_HARD(gvec_fceq_s, float32_ceq, float32, hard_ceq, false)
 DO_3OP(gvec_fceq_d, float64_ceq, float64)
 
 DO_3OP(gvec_fcge_h, float16_cge, float16)
-DO_3OP(gvec_fcge_s, float32_cge, float32)
+DO_3OP_HARD(gvec_fcge_s, float32_cge, float32, hard_cge, false)
 DO_3OP(gvec_fcge_d, float64_cge, float64)
 
 DO_3OP(gvec_fcgt_h, float16_cgt, float16)
-DO_3OP(gvec_fcgt_s, float32_cgt, float32)
+DO_3OP_HARD(gvec_fcgt_s, float32_cgt, float32, hard_cgt, false)
 DO_3OP(gvec_fcgt_d, float64_cgt, float64)
 
 DO_3OP(gvec_facge_h, float16_acge, float16)
-DO_3OP(gvec_facge_s, float32_acge, float32)
+DO_3OP_HARD(gvec_facge_s, float32_acge, float32, hard_acge, false)
 DO_3OP(gvec_facge_d, float64_acge, float64)
 
 DO_3OP(gvec_facgt_h, float16_acgt, float16)
-DO_3OP(gvec_facgt_s, float32_acgt, float32)
+DO_3OP_HARD(gvec_facgt_s, float32_acgt, float32, hard_acgt, false)
 DO_3OP(gvec_facgt_d, float64_acgt, float64)
 
 DO_3OP(gvec_fmax_h, float16_max, float16)
-DO_3OP(gvec_fmax_s, float32_max, float32)
+DO_3OP_HARD(gvec_fmax_s, float32_max, float32, hard_max, false)
 DO_3OP(gvec_fmax_d, float64_max, float64)
 
 DO_3OP(gvec_fmin_h, float16_min, float16)
-DO_3OP(gvec_fmin_s, float32_min, float32)
+DO_3OP_HARD(gvec_fmin_s, float32_min, float32, hard_min, false)
 DO_3OP(gvec_fmin_d, float64_min, float64)
 
 DO_3OP(gvec_fmaxnum_h, float16_maxnum, float16)
-DO_3OP(gvec_fmaxnum_s, float32_maxnum, float32)
+DO_3OP_HARD(gvec_fmaxnum_s, float32_maxnum, float32, hard_max, false)
 DO_3OP(gvec_fmaxnum_d, float64_maxnum, float64)
 
 DO_3OP(gvec_fminnum_h, float16_minnum, float16)
-DO_3OP(gvec_fminnum_s, float32_minnum, float32)
+DO_3OP_HARD(gvec_fminnum_s, float32_minnum, float32, hard_min, false)
 DO_3OP(gvec_fminnum_d, float64_minnum, float64)
 
 DO_3OP(gvec_recps_nf_h, float16_recps_nf, float16)
-DO_3OP(gvec_recps_nf_s, float32_recps_nf, float32)
+DO_3OP_HARD(gvec_recps_nf_s, float32_recps_nf, float32, hard_recps_nf, true)
 
 DO_3OP(gvec_rsqrts_nf_h, float16_rsqrts_nf, float16)
-DO_3OP(gvec_rsqrts_nf_s, float32_rsqrts_nf, float32)
+DO_3OP_HARD(gvec_rsqrts_nf_s, float32_rsqrts_nf, float32, hard_rsqrts_nf, true)
 
 /* Non-fused multiply-add (unlike float16_muladd etc, which are fused) */
 static float16 float16_muladd_nf(float16 dest, float16 op1, float16 op2,
@@ -1638,18 +1644,18 @@ void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
 }
 
 DO_MULADD(gvec_fmla_nf_h, float16_muladd_nf, float16)
-DO_MULADD(gvec_fmla_nf_s, float32_muladd_nf, float32)
+DO_MULADD_HARD(gvec_fmla_nf_s, float32_muladd_nf, float32, hard_muladd_nf)
 
 DO_MULADD(gvec_fmls_nf_h, float16_mulsub_nf, float16)
-DO_MULADD(gvec_fmls_nf_s, float32_mulsub_nf, float32)
+DO_MULADD_HARD(gvec_fmls_nf_s, float32_mulsub_nf, float32, hard_mulsub_nf)
 
 DO_MULADD(gvec_vfma_h, float16_muladd_f, float16)
-DO_MULADD(gvec_vfma_s, float32_muladd_f, float32)
+DO_FMA_HARD(gvec_vfma_s, float32_muladd_f, float32, hard_vfma)
 DO_MULADD(gvec_vfma_d, float64_muladd_f, float64)
 DO_MULADD(gvec_bfmla, bfloat16_muladd_f, bfloat16)
 
 DO_MULADD(gvec_vfms_h, float16_mulsub_f, float16)
-DO_MULADD(gvec_vfms_s, float32_mulsub_f, float32)
+DO_FMA_HARD(gvec_vfms_s, float32_mulsub_f, float32, hard_vfms)
 DO_MULADD(gvec_vfms_d, float64_mulsub_f, float64)
 DO_MULADD(gvec_bfmls, bfloat16_mulsub_f, bfloat16)
 
@@ -1716,7 +1722,8 @@ DO_MLA_IDX(gvec_mls_idx_d, uint64_t, -, H8)
 
 DO_FMUL_IDX(gvec_fmul_idx_b16, nop, bfloat16_mul, float16, H2)
 DO_FMUL_IDX(gvec_fmul_idx_h, nop, float16_mul, float16, H2)
-DO_FMUL_IDX(gvec_fmul_idx_s, nop, float32_mul, float32, H4)
+DO_FMUL_IDX_HARD(gvec_fmul_idx_s, nop, float32_mul, float32, H4,
+                 hard_mul_idx, vec_noflush)
 DO_FMUL_IDX(gvec_fmul_idx_d, nop, float64_mul, float64, H8)
 
 #undef nop
@@ -1726,9 +1733,11 @@ DO_FMUL_IDX(gvec_fmul_idx_d, nop, float64_mul, float64, H8)
  * the fused ops below they assume accumulate both from and into Vd.
  */
 DO_FMUL_IDX(gvec_fmla_nf_idx_h, float16_add, float16_mul, float16, H2)
-DO_FMUL_IDX(gvec_fmla_nf_idx_s, float32_add, float32_mul, float32, H4)
+DO_FMUL_IDX_HARD(gvec_fmla_nf_idx_s, float32_add, float32_mul, float32, H4,
+                 hard_muladd_nf, vec_flush)
 DO_FMUL_IDX(gvec_fmls_nf_idx_h, float16_sub, float16_mul, float16, H2)
-DO_FMUL_IDX(gvec_fmls_nf_idx_s, float32_sub, float32_mul, float32, H4)
+DO_FMUL_IDX_HARD(gvec_fmls_nf_idx_s, float32_sub, float32_mul, float32, H4,
+                 hard_mulsub_nf, vec_flush)
 
 #define DO_FMLA_IDX(NAME, TYPE, H, NEGX, NEGF)                             \
 void HELPER(NAME)(void *vd, void *vn, void *vm, void *va,                  \
@@ -2598,15 +2607,19 @@ DO_3OP_PAIR_NO_STATUS(gvec_uminp_s, MIN, uint32_t, H4)
 
 DO_VCVT_FIXED(gvec_vcvt_sd, helper_vfp_sqtod, uint64_t)
 DO_VCVT_FIXED(gvec_vcvt_ud, helper_vfp_uqtod, uint64_t)
-DO_VCVT_FIXED(gvec_vcvt_sf, helper_vfp_sltos, uint32_t)
-DO_VCVT_FIXED(gvec_vcvt_uf, helper_vfp_ultos, uint32_t)
+DO_VCVT_FIXED_HARD(gvec_vcvt_sf, helper_vfp_sltos, uint32_t, hard_sitof,
+                   vec_noflush)
+DO_VCVT_FIXED_HARD(gvec_vcvt_uf, helper_vfp_ultos, uint32_t, hard_uitof,
+                   vec_noflush)
 DO_VCVT_FIXED(gvec_vcvt_sh, helper_vfp_shtoh, uint16_t)
 DO_VCVT_FIXED(gvec_vcvt_uh, helper_vfp_uhtoh, uint16_t)
 
 DO_VCVT_FIXED(gvec_vcvt_rz_ds, helper_vfp_tosqd_round_to_zero, uint64_t)
 DO_VCVT_FIXED(gvec_vcvt_rz_du, helper_vfp_touqd_round_to_zero, uint64_t)
-DO_VCVT_FIXED(gvec_vcvt_rz_fs, helper_vfp_tosls_round_to_zero, uint32_t)
-DO_VCVT_FIXED(gvec_vcvt_rz_fu, helper_vfp_touls_round_to_zero, uint32_t)
+DO_VCVT_FIXED_HARD(gvec_vcvt_rz_fs, helper_vfp_tosls_round_to_zero,
+                   uint32_t, hard_ftosi_rz, vec_flush)
+DO_VCVT_FIXED_HARD(gvec_vcvt_rz_fu, helper_vfp_touls_round_to_zero,
+                   uint32_t, hard_ftoui_rz, vec_flush)
 DO_VCVT_FIXED(gvec_vcvt_rz_hs, helper_vfp_toshh_round_to_zero, uint16_t)
 DO_VCVT_FIXED(gvec_vcvt_rz_hu, helper_vfp_touhh_round_to_zero, uint16_t)
 
