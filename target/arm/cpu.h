@@ -700,6 +700,9 @@ typedef struct CPUArchState {
 
         uint64_t zcr_el[4];   /* ZCR_EL[1-3] */
         uint64_t smcr_el[4];  /* SMCR_EL[1-3] */
+
+        /* Interleaved data of a Neon VST2 or VST4, only valid within it */
+        uint64_t neon_st[4];
     } vfp;
 
     uint64_t exclusive_addr;

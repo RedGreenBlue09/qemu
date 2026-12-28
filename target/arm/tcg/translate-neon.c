@@ -463,6 +463,51 @@ static void gen_neon_ldst_base_update(DisasContext *s, int rm, int rn,
     }
 }
 
+/*
+ * Load or store one set of 2 or 4 interleaved D registers with 64-bit
+ * accesses, leaving it to a helper to rearrange the elements.
+ */
+static void gen_neon_ldst_interleaved(DisasContext *s, bool load, int vd,
+                                      int spacing, int interleave, int size,
+                                      TCGv_i32 addr, int mmu_idx, MemOp *mop)
+{
+    typedef void LdStFn(TCGv_env, TCGv_i32);
+    static LdStFn * const fns[2][2][3] = {
+        { { gen_helper_neon_st2_b, gen_helper_neon_st2_h,
+            gen_helper_neon_st2_s },
+          { gen_helper_neon_st4_b, gen_helper_neon_st4_h,
+            gen_helper_neon_st4_s } },
+        { { gen_helper_neon_ld2_b, gen_helper_neon_ld2_h,
+            gen_helper_neon_ld2_s },
+          { gen_helper_neon_ld4_b, gen_helper_neon_ld4_h,
+            gen_helper_neon_ld4_s } },
+    };
+    LdStFn *fn = fns[load][interleave == 4][size];
+    TCGv_i32 desc = tcg_constant_i32(vd | (spacing << 5));
+    TCGv_i64 t = tcg_temp_new_i64();
+    int i;
+
+    if (!load) {
+        fn(tcg_env, desc);
+    }
+    for (i = 0; i < interleave; i++) {
+        if (load) {
+            gen_aa32_ld_internal_i64(s, t, addr, mmu_idx, *mop);
+            write_neon_element64(t, vd + spacing * i, 0, MO_64);
+        } else {
+            tcg_gen_ld_i64(t, tcg_env,
+                           offsetof(CPUARMState, vfp.neon_st[i]));
+            gen_aa32_st_internal_i64(s, t, addr, mmu_idx, *mop);
+        }
+        tcg_gen_addi_i32(addr, addr, 8);
+        /* Subsequent memory operations inherit alignment */
+        *mop &= ~MO_AMASK;
+    }
+    if (load) {
+        fn(tcg_env, desc);
+    }
+}
+
 static bool trans_VLDST_multiple(DisasContext *s, arg_VLDST_multiple *a)
 {
     /* Neon load/store multiple structures */
@@ -538,6 +583,20 @@ static bool trans_VLDST_multiple(DisasContext *s, arg_VLDST_multiple *a)
     tmp64 = tcg_temp_new_i64();
     addr = tcg_temp_new_i32();
     load_reg_var(s, addr, a->rn);
+
+    if ((interleave == 2 || interleave == 4) && endian == MO_LE) {
+        /* As above, the alignment is that of the elements. */
+        if (align == MO_ALIGN) {
+            align = pow2_align(size);
+        }
+        mop = endian | MO_64 | align;
+        for (reg = 0; reg < nregs; reg++) {
+            gen_neon_ldst_interleaved(s, a->l, a->vd + reg, spacing,
+                                      interleave, size, addr, mmu_idx, &mop);
+        }
+        gen_neon_ldst_base_update(s, a->rm, a->rn, nregs * interleave * 8);
+        return true;
+    }
 
     mop = endian | size | align;
     for (reg = 0; reg < nregs; reg++) {
@@ -1105,6 +1164,42 @@ DO_2SH(VQSHLU, gen_neon_sqshlui)
 DO_2SH(VQSHL_U, gen_neon_uqshli)
 DO_2SH(VQSHL_S, gen_neon_sqshli)
 
+/* Common checks for narrowing a Q register to a D register */
+static bool do_narrow_check(DisasContext *s, int vd, int vm, bool *done)
+{
+    *done = true;
+
+    if (!arm_dc_feature(s, ARM_FEATURE_NEON)) {
+        return false;
+    }
+
+    /* UNDEF accesses to D16-D31 if they don't exist. */
+    if (!dc_isar_feature(aa32_simd_r32, s) && ((vd | vm) & 0x10)) {
+        return false;
+    }
+
+    if (vm & 1) {
+        return false;
+    }
+
+    *done = !neon_access_check(s);
+    return true;
+}
+
+/* Saturating narrow, after an optional and optionally rounding right shift */
+static bool do_narrow_sat(DisasContext *s, int vd, int vm, int shift,
+                          bool round, gen_helper_gvec_3 *fn)
+{
+    bool done, ret = do_narrow_check(s, vd, vm, &done);
+
+    if (!done) {
+        tcg_gen_gvec_3_ool(neon_full_reg_offset(vd), neon_full_reg_offset(vm),
+                           offsetof(CPUARMState, vfp.qc), 8, 8,
+                           shift | (round << 8), fn);
+    }
+    return ret;
+}
+
 static bool do_2shift_narrow_64(DisasContext *s, arg_2reg_shift *a,
                                 NeonGenTwo64OpFn *shiftfn,
                                 NeonGenOne64OpEnvFn *narrowfn)
@@ -1154,86 +1249,25 @@ static bool do_2shift_narrow_64(DisasContext *s, arg_2reg_shift *a,
     return true;
 }
 
-static bool do_2shift_narrow_32(DisasContext *s, arg_2reg_shift *a,
-                                NeonGenTwoOpFn *shiftfn,
-                                NeonGenOne64OpEnvFn *narrowfn)
-{
-    /* 2-reg-and-shift narrowing-shift operations, size < 3 case */
-    TCGv_i32 constimm, rm1, rm2, rm3, rm4;
-    TCGv_i64 rtmp;
-    uint32_t imm;
-
-    if (!arm_dc_feature(s, ARM_FEATURE_NEON)) {
-        return false;
-    }
-
-    /* UNDEF accesses to D16-D31 if they don't exist. */
-    if (!dc_isar_feature(aa32_simd_r32, s) &&
-        ((a->vd | a->vm) & 0x10)) {
-        return false;
-    }
-
-    if (a->vm & 1) {
-        return false;
-    }
-
-    if (!neon_access_check(s)) {
-        return true;
-    }
-
-    /*
-     * This is always a right shift, and the shiftfn is always a
-     * left-shift helper, which thus needs the negated shift count
-     * duplicated into each lane of the immediate value.
-     */
-    if (a->size == 1) {
-        imm = (uint16_t)(-a->shift);
-        imm |= imm << 16;
-    } else {
-        /* size == 2 */
-        imm = -a->shift;
-    }
-    constimm = tcg_constant_i32(imm);
-
-    /* Load all inputs first to avoid potential overwrite */
-    rm1 = tcg_temp_new_i32();
-    rm2 = tcg_temp_new_i32();
-    rm3 = tcg_temp_new_i32();
-    rm4 = tcg_temp_new_i32();
-    read_neon_element32(rm1, a->vm, 0, MO_32);
-    read_neon_element32(rm2, a->vm, 1, MO_32);
-    read_neon_element32(rm3, a->vm, 2, MO_32);
-    read_neon_element32(rm4, a->vm, 3, MO_32);
-    rtmp = tcg_temp_new_i64();
-
-    shiftfn(rm1, rm1, constimm);
-    shiftfn(rm2, rm2, constimm);
-
-    tcg_gen_concat_i32_i64(rtmp, rm1, rm2);
-
-    narrowfn(rtmp, tcg_env, rtmp);
-    write_neon_element64(rtmp, a->vd, 0, MO_32);
-
-    shiftfn(rm3, rm3, constimm);
-    shiftfn(rm4, rm4, constimm);
-
-    tcg_gen_concat_i32_i64(rtmp, rm3, rm4);
-
-    narrowfn(rtmp, tcg_env, rtmp);
-    write_neon_element64(rtmp, a->vd, 1, MO_32);
-    return true;
-}
-
 #define DO_2SN_64(INSN, FUNC, NARROWFUNC)                               \
     static bool trans_##INSN##_2sh(DisasContext *s, arg_2reg_shift *a)  \
     {                                                                   \
         return do_2shift_narrow_64(s, a, FUNC, NARROWFUNC);             \
     }
-#define DO_2SN_32(INSN, FUNC, NARROWFUNC)                               \
+#define DO_2SN_SAT(INSN, ROUND, FUNC)                                   \
     static bool trans_##INSN##_2sh(DisasContext *s, arg_2reg_shift *a)  \
     {                                                                   \
-        return do_2shift_narrow_32(s, a, FUNC, NARROWFUNC);             \
+        return do_narrow_sat(s, a->vd, a->vm, a->shift, ROUND, FUNC);   \
     }
+
+/* dest = src | (src >> shift) */
+static void gen_neon_fold_i64(TCGv_i64 dest, TCGv_i64 src, int shift)
+{
+    TCGv_i64 tmp = tcg_temp_new_i64();
+
+    tcg_gen_shri_i64(tmp, src, shift);
+    tcg_gen_or_i64(dest, src, tmp);
+}
 
 static void gen_neon_narrow_u32(TCGv_i64 dest, TCGv_ptr env, TCGv_i64 src)
 {
@@ -1242,44 +1276,146 @@ static void gen_neon_narrow_u32(TCGv_i64 dest, TCGv_ptr env, TCGv_i64 src)
 
 static void gen_neon_narrow_u16(TCGv_i64 dest, TCGv_ptr env, TCGv_i64 src)
 {
-    gen_helper_neon_narrow_u16(dest, src);
+    /* Only the low 32 bits of the result matter. */
+    tcg_gen_andi_i64(dest, src, 0x0000ffff0000ffffull);
+    gen_neon_fold_i64(dest, dest, 16);
 }
 
 static void gen_neon_narrow_u8(TCGv_i64 dest, TCGv_ptr env, TCGv_i64 src)
 {
-    gen_helper_neon_narrow_u8(dest, src);
+    /* Only the low 32 bits of the result matter. */
+    tcg_gen_andi_i64(dest, src, 0x00ff00ff00ff00ffull);
+    gen_neon_fold_i64(dest, dest, 8);
+    tcg_gen_andi_i64(dest, dest, 0x0000ffff0000ffffull);
+    gen_neon_fold_i64(dest, dest, 16);
 }
 
-DO_2SN_64(VSHRN_64, gen_ushl_i64, gen_neon_narrow_u32)
-DO_2SN_32(VSHRN_32, gen_ushl_i32, gen_neon_narrow_u16)
-DO_2SN_32(VSHRN_16, gen_helper_neon_shl_u16, gen_neon_narrow_u8)
+/* Right shift and narrow without saturation, for elements of 8 << a->size */
+static bool do_shrn(DisasContext *s, arg_2reg_shift *a, bool round)
+{
+    static NeonGenTwo64OpFn * const addfn[] = {
+        NULL,
+        tcg_gen_vec_add16_i64,
+        tcg_gen_vec_add32_i64,
+        tcg_gen_add_i64,
+    };
+    static NeonGenOne64OpEnvFn * const narrowfn[] = {
+        NULL,
+        gen_neon_narrow_u8,
+        gen_neon_narrow_u16,
+        gen_neon_narrow_u32,
+    };
+    bool done, ret = do_narrow_check(s, a->vd, a->vm, &done);
+    TCGv_i64 t[2];
+    int i;
 
-DO_2SN_64(VRSHRN_64, gen_helper_neon_rshl_u64, gen_neon_narrow_u32)
-DO_2SN_32(VRSHRN_32, gen_helper_neon_rshl_u32, gen_neon_narrow_u16)
-DO_2SN_32(VRSHRN_16, gen_helper_neon_rshl_u16, gen_neon_narrow_u8)
+    if (done) {
+        return ret;
+    }
+
+    /* Load both inputs first to avoid potential overwrite if rm == rd */
+    for (i = 0; i < 2; i++) {
+        t[i] = tcg_temp_new_i64();
+        read_neon_element64(t[i], a->vm, i, MO_64);
+    }
+    for (i = 0; i < 2; i++) {
+        /*
+         * The shift is at most half the element size, so neither the carry
+         * out of an element nor the bits shifted in from its neighbour can
+         * end up in the half that is kept.
+         */
+        if (round) {
+            uint64_t half = dup_const(a->size, 1ull << (a->shift - 1));
+            addfn[a->size](t[i], t[i], tcg_constant_i64(half));
+        }
+        tcg_gen_shri_i64(t[i], t[i], a->shift);
+        narrowfn[a->size](t[i], tcg_env, t[i]);
+        write_neon_element64(t[i], a->vd, i, MO_32);
+    }
+    return true;
+}
+
+#define DO_SHRN(INSN, ROUND)                                            \
+    static bool trans_##INSN##_2sh(DisasContext *s, arg_2reg_shift *a)  \
+    {                                                                   \
+        return do_shrn(s, a, ROUND);                                    \
+    }
+
+DO_SHRN(VSHRN_64, false)
+DO_SHRN(VSHRN_32, false)
+DO_SHRN(VSHRN_16, false)
+
+DO_SHRN(VRSHRN_64, true)
+DO_SHRN(VRSHRN_32, true)
+DO_SHRN(VRSHRN_16, true)
 
 DO_2SN_64(VQSHRUN_64, gen_sshl_i64, gen_helper_neon_unarrow_sat32)
-DO_2SN_32(VQSHRUN_32, gen_sshl_i32, gen_helper_neon_unarrow_sat16)
-DO_2SN_32(VQSHRUN_16, gen_helper_neon_shl_s16, gen_helper_neon_unarrow_sat8)
+DO_2SN_SAT(VQSHRUN_32, false, gen_helper_neon_sqshrun_h)
+DO_2SN_SAT(VQSHRUN_16, false, gen_helper_neon_sqshrun_b)
 
 DO_2SN_64(VQRSHRUN_64, gen_helper_neon_rshl_s64, gen_helper_neon_unarrow_sat32)
-DO_2SN_32(VQRSHRUN_32, gen_helper_neon_rshl_s32, gen_helper_neon_unarrow_sat16)
-DO_2SN_32(VQRSHRUN_16, gen_helper_neon_rshl_s16, gen_helper_neon_unarrow_sat8)
+DO_2SN_SAT(VQRSHRUN_32, true, gen_helper_neon_sqshrun_h)
+DO_2SN_SAT(VQRSHRUN_16, true, gen_helper_neon_sqshrun_b)
 DO_2SN_64(VQSHRN_S64, gen_sshl_i64, gen_helper_neon_narrow_sat_s32)
-DO_2SN_32(VQSHRN_S32, gen_sshl_i32, gen_helper_neon_narrow_sat_s16)
-DO_2SN_32(VQSHRN_S16, gen_helper_neon_shl_s16, gen_helper_neon_narrow_sat_s8)
+DO_2SN_SAT(VQSHRN_S32, false, gen_helper_neon_sqshrn_h)
+DO_2SN_SAT(VQSHRN_S16, false, gen_helper_neon_sqshrn_b)
 
 DO_2SN_64(VQRSHRN_S64, gen_helper_neon_rshl_s64, gen_helper_neon_narrow_sat_s32)
-DO_2SN_32(VQRSHRN_S32, gen_helper_neon_rshl_s32, gen_helper_neon_narrow_sat_s16)
-DO_2SN_32(VQRSHRN_S16, gen_helper_neon_rshl_s16, gen_helper_neon_narrow_sat_s8)
+DO_2SN_SAT(VQRSHRN_S32, true, gen_helper_neon_sqshrn_h)
+DO_2SN_SAT(VQRSHRN_S16, true, gen_helper_neon_sqshrn_b)
 
 DO_2SN_64(VQSHRN_U64, gen_ushl_i64, gen_helper_neon_narrow_sat_u32)
-DO_2SN_32(VQSHRN_U32, gen_ushl_i32, gen_helper_neon_narrow_sat_u16)
-DO_2SN_32(VQSHRN_U16, gen_helper_neon_shl_u16, gen_helper_neon_narrow_sat_u8)
+DO_2SN_SAT(VQSHRN_U32, false, gen_helper_neon_uqshrn_h)
+DO_2SN_SAT(VQSHRN_U16, false, gen_helper_neon_uqshrn_b)
 
 DO_2SN_64(VQRSHRN_U64, gen_helper_neon_rshl_u64, gen_helper_neon_narrow_sat_u32)
-DO_2SN_32(VQRSHRN_U32, gen_helper_neon_rshl_u32, gen_helper_neon_narrow_sat_u16)
-DO_2SN_32(VQRSHRN_U16, gen_helper_neon_rshl_u16, gen_helper_neon_narrow_sat_u8)
+DO_2SN_SAT(VQRSHRN_U32, true, gen_helper_neon_uqshrn_h)
+DO_2SN_SAT(VQRSHRN_U16, true, gen_helper_neon_uqshrn_b)
+
+static void gen_neon_widen_u16(TCGv_i64 dest, TCGv_i32 src)
+{
+    TCGv_i64 tmp = tcg_temp_new_i64();
+
+    tcg_gen_extu_i32_i64(dest, src);
+    tcg_gen_shli_i64(tmp, dest, 16);
+    tcg_gen_or_i64(dest, dest, tmp);
+    tcg_gen_andi_i64(dest, dest, 0x0000ffff0000ffffull);
+}
+
+static void gen_neon_widen_u8(TCGv_i64 dest, TCGv_i32 src)
+{
+    TCGv_i64 tmp = tcg_temp_new_i64();
+
+    gen_neon_widen_u16(dest, src);
+    tcg_gen_shli_i64(tmp, dest, 8);
+    tcg_gen_or_i64(dest, dest, tmp);
+    tcg_gen_andi_i64(dest, dest, 0x00ff00ff00ff00ffull);
+}
+
+/*
+ * Sign extend zero extended elements in place. sign has the sign bit of the
+ * narrow element, and msb that of the wide one, which keeps the subtraction
+ * from borrowing from the next element.
+ */
+static void gen_neon_sext_i64(TCGv_i64 dest, uint64_t sign, uint64_t msb)
+{
+    tcg_gen_xori_i64(dest, dest, sign | msb);
+    tcg_gen_subi_i64(dest, dest, sign);
+    tcg_gen_xori_i64(dest, dest, msb);
+}
+
+static void gen_neon_widen_s16(TCGv_i64 dest, TCGv_i32 src)
+{
+    gen_neon_widen_u16(dest, src);
+    gen_neon_sext_i64(dest, dup_const(MO_32, 0x8000),
+                      dup_const(MO_32, 0x80000000u));
+}
+
+static void gen_neon_widen_s8(TCGv_i64 dest, TCGv_i32 src)
+{
+    gen_neon_widen_u8(dest, src);
+    gen_neon_sext_i64(dest, dup_const(MO_16, 0x80), dup_const(MO_16, 0x8000));
+}
 
 static bool do_vshll_2sh(DisasContext *s, arg_2reg_shift *a,
                          NeonGenWidenFn *widenfn, bool u)
@@ -1346,8 +1482,8 @@ static bool do_vshll_2sh(DisasContext *s, arg_2reg_shift *a,
 static bool trans_VSHLL_S_2sh(DisasContext *s, arg_2reg_shift *a)
 {
     static NeonGenWidenFn * const widenfn[] = {
-        gen_helper_neon_widen_s8,
-        gen_helper_neon_widen_s16,
+        gen_neon_widen_s8,
+        gen_neon_widen_s16,
         tcg_gen_ext_i32_i64,
     };
     return do_vshll_2sh(s, a, widenfn[a->size], false);
@@ -1356,8 +1492,8 @@ static bool trans_VSHLL_S_2sh(DisasContext *s, arg_2reg_shift *a)
 static bool trans_VSHLL_U_2sh(DisasContext *s, arg_2reg_shift *a)
 {
     static NeonGenWidenFn * const widenfn[] = {
-        gen_helper_neon_widen_u8,
-        gen_helper_neon_widen_u16,
+        gen_neon_widen_u8,
+        gen_neon_widen_u16,
         tcg_gen_extu_i32_i64,
     };
     return do_vshll_2sh(s, a, widenfn[a->size], true);
@@ -1555,8 +1691,8 @@ static bool do_prewiden_3d(DisasContext *s, arg_3diff *a,
     static bool trans_##INSN##_3d(DisasContext *s, arg_3diff *a)        \
     {                                                                   \
         static NeonGenWidenFn * const widenfn[] = {                     \
-            gen_helper_neon_widen_##S##8,                               \
-            gen_helper_neon_widen_##S##16,                              \
+            gen_neon_widen_##S##8,                                      \
+            gen_neon_widen_##S##16,                                     \
             NULL, NULL,                                                 \
         };                                                              \
         static NeonGenTwo64OpFn * const addfn[] = {                     \
@@ -2690,17 +2826,32 @@ static bool do_vmovn(DisasContext *s, arg_2misc *a,
     }
 
 DO_VMOVN(VMOVN, gen_neon_narrow_u)
-DO_VMOVN(VQMOVUN, gen_helper_neon_unarrow_sat)
-DO_VMOVN(VQMOVN_S, gen_helper_neon_narrow_sat_s)
-DO_VMOVN(VQMOVN_U, gen_helper_neon_narrow_sat_u)
+
+#define DO_VQMOVN(INSN, FUNC, FUNC64)                           \
+    static bool trans_##INSN(DisasContext *s, arg_2misc *a)     \
+    {                                                           \
+        static gen_helper_gvec_3 * const fn[] = {               \
+            gen_helper_neon_##FUNC##_b,                         \
+            gen_helper_neon_##FUNC##_h,                         \
+        };                                                      \
+        if (a->size >= 2) {                                     \
+            return do_vmovn(s, a, a->size == 2 ? FUNC64 : NULL); \
+        }                                                       \
+        return do_narrow_sat(s, a->vd, a->vm, 0, false,         \
+                             fn[a->size]);                      \
+    }
+
+DO_VQMOVN(VQMOVUN, sqshrun, gen_helper_neon_unarrow_sat32)
+DO_VQMOVN(VQMOVN_S, sqshrn, gen_helper_neon_narrow_sat_s32)
+DO_VQMOVN(VQMOVN_U, uqshrn, gen_helper_neon_narrow_sat_u32)
 
 static bool trans_VSHLL(DisasContext *s, arg_2misc *a)
 {
     TCGv_i32 rm0, rm1;
     TCGv_i64 rd;
     static NeonGenWidenFn * const widenfns[] = {
-        gen_helper_neon_widen_u8,
-        gen_helper_neon_widen_u16,
+        gen_neon_widen_u8,
+        gen_neon_widen_u16,
         tcg_gen_extu_i32_i64,
         NULL,
     };

@@ -12,7 +12,12 @@
 #include "helper.h"
 #include "tcg/tcg-gvec-desc.h"
 #include "fpu/softfloat.h"
+#include "qemu/int128.h"
 #include "vec_internal.h"
+
+#ifdef __x86_64__
+#include <tmmintrin.h>
+#endif
 
 #define SIGNBIT (uint32_t)0x80000000
 #define SIGNBIT64 ((uint64_t)1 << 63)
@@ -644,6 +649,154 @@ uint32_t HELPER(neon_narrow_round_high_u16)(uint64_t x)
     return ((x >> 16) & 0xffff) | ((x >> 32) & 0xffff0000);
 }
 
+/*
+ * Shift right, optionally rounding, and narrow with saturation: from Q
+ * register vn to D register vd, which may be a part of it. The immediate
+ * is the shift count, which can be 0, with bit 8 set for rounding.
+ */
+#ifdef __x86_64__
+static inline void store_narrow_sat(void *vd, void *vq, __m128i d, __m128i ok)
+{
+    _mm_storel_epi64(vd, d);
+    if (_mm_movemask_epi8(ok) != 0xffff) {
+        *(uint32_t *)vq = 1;
+    }
+}
+
+static inline __m128i load_shr_epi16(const void *vn, uint32_t desc, bool sign)
+{
+    __m128i x = _mm_loadu_si128(vn);
+    int data = simd_data(desc), shift = data & 0xff;
+
+    if (shift) {
+        __m128i cnt = _mm_cvtsi32_si128(shift), r = _mm_setzero_si128();
+
+        if (data & 0x100) {
+            /* Bit 0 of the value shifted by one less is what rounds up. */
+            r = _mm_srl_epi16(x, _mm_cvtsi32_si128(shift - 1));
+            r = _mm_and_si128(r, _mm_set1_epi16(1));
+        }
+        x = sign ? _mm_sra_epi16(x, cnt) : _mm_srl_epi16(x, cnt);
+        x = _mm_add_epi16(x, r);
+    }
+    return x;
+}
+
+void HELPER(neon_sqshrun_b)(void *vd, void *vn, void *vq, uint32_t desc)
+{
+    __m128i x = load_shr_epi16(vn, desc, true);
+    __m128i d = _mm_packus_epi16(x, x);
+
+    store_narrow_sat(vd, vq, d, _mm_cmpeq_epi16(x,
+                     _mm_unpacklo_epi8(d, _mm_setzero_si128())));
+}
+
+void HELPER(neon_sqshrn_b)(void *vd, void *vn, void *vq, uint32_t desc)
+{
+    __m128i x = load_shr_epi16(vn, desc, true);
+    __m128i d = _mm_packs_epi16(x, x);
+
+    store_narrow_sat(vd, vq, d, _mm_cmpeq_epi16(x,
+                     _mm_srai_epi16(_mm_unpacklo_epi8(d, d), 8)));
+}
+
+void HELPER(neon_uqshrn_b)(void *vd, void *vn, void *vq, uint32_t desc)
+{
+    __m128i x = load_shr_epi16(vn, desc, false);
+    __m128i excess = _mm_subs_epu16(x, _mm_set1_epi16(0xff));
+
+    x = _mm_sub_epi16(x, excess);
+    store_narrow_sat(vd, vq, _mm_packus_epi16(x, x),
+                     _mm_cmpeq_epi16(excess, _mm_setzero_si128()));
+}
+
+static inline __m128i load_shr_epi32(const void *vn, uint32_t desc, bool sign)
+{
+    __m128i x = _mm_loadu_si128(vn);
+    int data = simd_data(desc), shift = data & 0xff;
+
+    if (shift) {
+        __m128i cnt = _mm_cvtsi32_si128(shift), r = _mm_setzero_si128();
+
+        if (data & 0x100) {
+            r = _mm_srl_epi32(x, _mm_cvtsi32_si128(shift - 1));
+            r = _mm_and_si128(r, _mm_set1_epi32(1));
+        }
+        x = sign ? _mm_sra_epi32(x, cnt) : _mm_srl_epi32(x, cnt);
+        x = _mm_add_epi32(x, r);
+    }
+    return x;
+}
+
+/* Saturate unsigned x; SSE2 only has the signed pack for this size. */
+static inline void narrow_sat_epu32(void *vd, void *vq, __m128i x, __m128i ok)
+{
+    __m128i fits = _mm_cmpeq_epi32(_mm_srli_epi32(x, 16), _mm_setzero_si128());
+
+    x = _mm_or_si128(x, _mm_xor_si128(fits, _mm_set1_epi32(-1)));
+    x = _mm_srai_epi32(_mm_slli_epi32(x, 16), 16);
+    store_narrow_sat(vd, vq, _mm_packs_epi32(x, x), _mm_and_si128(ok, fits));
+}
+
+void HELPER(neon_sqshrun_h)(void *vd, void *vn, void *vq, uint32_t desc)
+{
+    __m128i x = load_shr_epi32(vn, desc, true);
+    __m128i neg = _mm_srai_epi32(x, 31);
+
+    narrow_sat_epu32(vd, vq, _mm_andnot_si128(neg, x),
+                     _mm_xor_si128(neg, _mm_set1_epi32(-1)));
+}
+
+void HELPER(neon_sqshrn_h)(void *vd, void *vn, void *vq, uint32_t desc)
+{
+    __m128i x = load_shr_epi32(vn, desc, true);
+    __m128i d = _mm_packs_epi32(x, x);
+
+    store_narrow_sat(vd, vq, d, _mm_cmpeq_epi32(x,
+                     _mm_srai_epi32(_mm_unpacklo_epi16(d, d), 16)));
+}
+
+void HELPER(neon_uqshrn_h)(void *vd, void *vn, void *vq, uint32_t desc)
+{
+    narrow_sat_epu32(vd, vq, load_shr_epi32(vn, desc, false),
+                     _mm_set1_epi32(-1));
+}
+#else
+
+#define DO_SHRN_SAT(NAME, TYPEN, TYPED, HN, HD, MIN_VAL, MAX_VAL)          \
+void HELPER(NAME)(void *vd, void *vn, void *vq, uint32_t desc)             \
+{                                                                          \
+    int data = simd_data(desc), shift = data & 0xff;                       \
+    TYPED *d = vd, r[8 / sizeof(TYPED)];                                   \
+    TYPEN *n = vn;                                                         \
+    bool sat = false;                                                      \
+    for (int i = 0; i < ARRAY_SIZE(r); i++) {                              \
+        int64_t x = n[HN(i)];                                              \
+        if (data & 0x100) {                                                \
+            x += 1ll << (shift - 1);                                       \
+        }                                                                  \
+        x >>= shift;                                                       \
+        r[i] = MAX(MIN(x, MAX_VAL), MIN_VAL);                              \
+        sat |= x < MIN_VAL || x > MAX_VAL;                                 \
+    }                                                                      \
+    for (int i = 0; i < ARRAY_SIZE(r); i++) {                              \
+        d[HD(i)] = r[i];                                                   \
+    }                                                                      \
+    if (sat) {                                                             \
+        *(uint32_t *)vq = 1;                                               \
+    }                                                                      \
+}
+
+DO_SHRN_SAT(neon_sqshrun_b, int16_t, uint8_t, H2, H1, 0, UINT8_MAX)
+DO_SHRN_SAT(neon_sqshrn_b, int16_t, int8_t, H2, H1, INT8_MIN, INT8_MAX)
+DO_SHRN_SAT(neon_uqshrn_b, uint16_t, uint8_t, H2, H1, 0, UINT8_MAX)
+DO_SHRN_SAT(neon_sqshrun_h, int32_t, uint16_t, H4, H2, 0, UINT16_MAX)
+DO_SHRN_SAT(neon_sqshrn_h, int32_t, int16_t, H4, H2, INT16_MIN, INT16_MAX)
+DO_SHRN_SAT(neon_uqshrn_h, uint32_t, uint16_t, H4, H2, 0, UINT16_MAX)
+
+#undef DO_SHRN_SAT
+#endif
+
 /* Only the low 32-bits of output are significant. */
 uint64_t HELPER(neon_unarrow_sat8)(CPUARMState *env, uint64_t x)
 {
@@ -1253,6 +1406,18 @@ uint64_t HELPER(neon_acgt_f64)(uint64_t a, uint64_t b, float_status *fpst)
 
 #define ELEM(V, N, SIZE) (((V) >> ((N) * (SIZE))) & ((1ull << (SIZE)) - 1))
 
+#ifdef __x86_64__
+void HELPER(neon_qunzip8)(void *vd, void *vm)
+{
+    __m128i d = _mm_loadu_si128(vd), m = _mm_loadu_si128(vm);
+    __m128i m8 = _mm_set1_epi16(0xff);
+    __m128i rd = _mm_packus_epi16(_mm_and_si128(d, m8), _mm_and_si128(m, m8));
+    __m128i rm = _mm_packus_epi16(_mm_srli_epi16(d, 8), _mm_srli_epi16(m, 8));
+
+    _mm_storeu_si128(vm, rm);
+    _mm_storeu_si128(vd, rd);
+}
+#else
 void HELPER(neon_qunzip8)(void *vd, void *vm)
 {
     uint64_t *rd = vd, *rm = vm;
@@ -1281,7 +1446,20 @@ void HELPER(neon_qunzip8)(void *vd, void *vm)
     rd[0] = d0;
     rd[1] = d1;
 }
+#endif
 
+#ifdef __x86_64__
+void HELPER(neon_qunzip16)(void *vd, void *vm)
+{
+    __m128i d = _mm_loadu_si128(vd), m = _mm_loadu_si128(vm);
+    __m128i rd = _mm_packs_epi32(_mm_srai_epi32(_mm_slli_epi32(d, 16), 16),
+                                  _mm_srai_epi32(_mm_slli_epi32(m, 16), 16));
+    __m128i rm = _mm_packs_epi32(_mm_srai_epi32(d, 16), _mm_srai_epi32(m, 16));
+
+    _mm_storeu_si128(vm, rm);
+    _mm_storeu_si128(vd, rd);
+}
+#else
 void HELPER(neon_qunzip16)(void *vd, void *vm)
 {
     uint64_t *rd = vd, *rm = vm;
@@ -1302,7 +1480,21 @@ void HELPER(neon_qunzip16)(void *vd, void *vm)
     rd[0] = d0;
     rd[1] = d1;
 }
+#endif
 
+#ifdef __x86_64__
+void HELPER(neon_qunzip32)(void *vd, void *vm)
+{
+    __m128i d = _mm_loadu_si128(vd), m = _mm_loadu_si128(vm);
+    __m128i rd = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(d),
+                                                 _mm_castsi128_ps(m), 0x88));
+    __m128i rm = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(d),
+                                                 _mm_castsi128_ps(m), 0xdd));
+
+    _mm_storeu_si128(vm, rm);
+    _mm_storeu_si128(vd, rd);
+}
+#else
 void HELPER(neon_qunzip32)(void *vd, void *vm)
 {
     uint64_t *rd = vd, *rm = vm;
@@ -1319,6 +1511,7 @@ void HELPER(neon_qunzip32)(void *vd, void *vm)
     rd[0] = d0;
     rd[1] = d1;
 }
+#endif
 
 void HELPER(neon_unzip8)(void *vd, void *vm)
 {
@@ -1352,6 +1545,17 @@ void HELPER(neon_unzip16)(void *vd, void *vm)
     rd[0] = d0;
 }
 
+#ifdef __x86_64__
+void HELPER(neon_qzip8)(void *vd, void *vm)
+{
+    __m128i d = _mm_loadu_si128(vd), m = _mm_loadu_si128(vm);
+    __m128i rd = _mm_unpacklo_epi8(d, m);
+    __m128i rm = _mm_unpackhi_epi8(d, m);
+
+    _mm_storeu_si128(vm, rm);
+    _mm_storeu_si128(vd, rd);
+}
+#else
 void HELPER(neon_qzip8)(void *vd, void *vm)
 {
     uint64_t *rd = vd, *rm = vm;
@@ -1380,7 +1584,19 @@ void HELPER(neon_qzip8)(void *vd, void *vm)
     rd[0] = d0;
     rd[1] = d1;
 }
+#endif
 
+#ifdef __x86_64__
+void HELPER(neon_qzip16)(void *vd, void *vm)
+{
+    __m128i d = _mm_loadu_si128(vd), m = _mm_loadu_si128(vm);
+    __m128i rd = _mm_unpacklo_epi16(d, m);
+    __m128i rm = _mm_unpackhi_epi16(d, m);
+
+    _mm_storeu_si128(vm, rm);
+    _mm_storeu_si128(vd, rd);
+}
+#else
 void HELPER(neon_qzip16)(void *vd, void *vm)
 {
     uint64_t *rd = vd, *rm = vm;
@@ -1401,7 +1617,19 @@ void HELPER(neon_qzip16)(void *vd, void *vm)
     rd[0] = d0;
     rd[1] = d1;
 }
+#endif
 
+#ifdef __x86_64__
+void HELPER(neon_qzip32)(void *vd, void *vm)
+{
+    __m128i d = _mm_loadu_si128(vd), m = _mm_loadu_si128(vm);
+    __m128i rd = _mm_unpacklo_epi32(d, m);
+    __m128i rm = _mm_unpackhi_epi32(d, m);
+
+    _mm_storeu_si128(vm, rm);
+    _mm_storeu_si128(vd, rd);
+}
+#else
 void HELPER(neon_qzip32)(void *vd, void *vm)
 {
     uint64_t *rd = vd, *rm = vm;
@@ -1418,6 +1646,7 @@ void HELPER(neon_qzip32)(void *vd, void *vm)
     rd[0] = d0;
     rd[1] = d1;
 }
+#endif
 
 void HELPER(neon_zip8)(void *vd, void *vm)
 {
@@ -1449,4 +1678,197 @@ void HELPER(neon_zip16)(void *vd, void *vm)
 
     rm[0] = m0;
     rd[0] = d0;
+}
+
+/*
+ * Rearranging elements for VLD2, VLD4, VST2 and VST4 (multiple structures).
+ * neon_ldN deinterleaves N D registers in place, which hold the data in
+ * memory order, and neon_stN interleaves them into vfp.neon_st. In both cases
+ * the first byte in memory is in the least significant bits.
+ * desc is Vd in [4:0] and the register spacing in [6:5].
+ */
+static inline uint64_t *neon_ldst_reg(CPUARMState *env, uint32_t desc, int n)
+{
+    return aa32_vfp_dreg(env, (desc & 0x1f) + n * (desc >> 5));
+}
+
+#ifdef __x86_64__
+static inline __m128i load_2d(const uint64_t *lo, const uint64_t *hi)
+{
+    return _mm_unpacklo_epi64(_mm_loadl_epi64((const void *)lo),
+                              _mm_loadl_epi64((const void *)hi));
+}
+
+static inline void store_2d(uint64_t *lo, uint64_t *hi, __m128i v)
+{
+    _mm_storel_epi64((void *)lo, v);
+    _mm_storel_epi64((void *)hi, _mm_unpackhi_epi64(v, v));
+}
+
+/* Each zip step halves the distance between the elements of a register. */
+#define DO_NEON_LDST(SUFF, ESIZE, STEPS)                                    \
+void HELPER(neon_ld2_##SUFF)(CPUARMState *env, uint32_t desc)               \
+{                                                                           \
+    uint64_t *r0 = neon_ldst_reg(env, desc, 0);                             \
+    uint64_t *r1 = neon_ldst_reg(env, desc, 1);                             \
+    __m128i a = load_2d(r0, r1);                                            \
+    for (int i = 0; i < STEPS; i++) {                                       \
+        a = _mm_unpacklo_epi##ESIZE(a, _mm_unpackhi_epi64(a, a));           \
+    }                                                                       \
+    store_2d(r0, r1, a);                                                    \
+}                                                                           \
+void HELPER(neon_ld4_##SUFF)(CPUARMState *env, uint32_t desc)               \
+{                                                                           \
+    uint64_t *r0 = neon_ldst_reg(env, desc, 0);                             \
+    uint64_t *r1 = neon_ldst_reg(env, desc, 1);                             \
+    uint64_t *r2 = neon_ldst_reg(env, desc, 2);                             \
+    uint64_t *r3 = neon_ldst_reg(env, desc, 3);                             \
+    __m128i a = load_2d(r0, r1), b = load_2d(r2, r3);                       \
+    for (int i = 0; i < STEPS; i++) {                                       \
+        __m128i t = _mm_unpacklo_epi##ESIZE(a, b);                          \
+        b = _mm_unpackhi_epi##ESIZE(a, b);                                  \
+        a = t;                                                              \
+    }                                                                       \
+    store_2d(r0, r1, a);                                                    \
+    store_2d(r2, r3, b);                                                    \
+}                                                                           \
+void HELPER(neon_st2_##SUFF)(CPUARMState *env, uint32_t desc)               \
+{                                                                           \
+    __m128i a = _mm_loadl_epi64((void *)neon_ldst_reg(env, desc, 0));       \
+    __m128i b = _mm_loadl_epi64((void *)neon_ldst_reg(env, desc, 1));       \
+    _mm_storeu_si128((void *)&env->vfp.neon_st[0],                          \
+                     _mm_unpacklo_epi##ESIZE(a, b));                        \
+}                                                                           \
+void HELPER(neon_st4_##SUFF)(CPUARMState *env, uint32_t desc)               \
+{                                                                           \
+    __m128i a = _mm_loadl_epi64((void *)neon_ldst_reg(env, desc, 0));       \
+    __m128i b = _mm_loadl_epi64((void *)neon_ldst_reg(env, desc, 1));       \
+    __m128i c = _mm_loadl_epi64((void *)neon_ldst_reg(env, desc, 2));       \
+    __m128i d = _mm_loadl_epi64((void *)neon_ldst_reg(env, desc, 3));       \
+    a = _mm_unpacklo_epi##ESIZE(a, c);                                      \
+    b = _mm_unpacklo_epi##ESIZE(b, d);                                      \
+    _mm_storeu_si128((void *)&env->vfp.neon_st[0],                          \
+                     _mm_unpacklo_epi##ESIZE(a, b));                        \
+    _mm_storeu_si128((void *)&env->vfp.neon_st[2],                          \
+                     _mm_unpackhi_epi##ESIZE(a, b));                        \
+}
+
+DO_NEON_LDST(b, 8, 3)
+DO_NEON_LDST(h, 16, 2)
+DO_NEON_LDST(s, 32, 1)
+#else
+static void neon_deinterleave(CPUARMState *env, uint32_t desc,
+                              int nregs, int esize)
+{
+    uint64_t in[4], out[4] = { };
+
+    for (int i = 0; i < nregs; i++) {
+        in[i] = *neon_ldst_reg(env, desc, i);
+    }
+    for (int i = 0; i < nregs * 64 / esize; i++) {
+        int pos = i * esize;
+
+        out[i % nregs] = deposit64(out[i % nregs], i / nregs * esize, esize,
+                                   extract64(in[pos / 64], pos % 64, esize));
+    }
+    for (int i = 0; i < nregs; i++) {
+        *neon_ldst_reg(env, desc, i) = out[i];
+    }
+}
+
+static void neon_interleave(CPUARMState *env, uint32_t desc,
+                            int nregs, int esize)
+{
+    uint64_t *out = env->vfp.neon_st;
+
+    for (int i = 0; i < nregs * 64 / esize; i++) {
+        int pos = i * esize;
+
+        out[pos / 64] = deposit64(out[pos / 64], pos % 64, esize,
+                                  extract64(*neon_ldst_reg(env, desc,
+                                                           i % nregs),
+                                            i / nregs * esize, esize));
+    }
+}
+
+#define DO_NEON_LDST(NAME, FUNC, NREGS, ESIZE)                              \
+void HELPER(NAME)(CPUARMState *env, uint32_t desc)                          \
+{                                                                           \
+    FUNC(env, desc, NREGS, ESIZE);                                          \
+}
+
+DO_NEON_LDST(neon_ld2_b, neon_deinterleave, 2, 8)
+DO_NEON_LDST(neon_ld2_h, neon_deinterleave, 2, 16)
+DO_NEON_LDST(neon_ld2_s, neon_deinterleave, 2, 32)
+DO_NEON_LDST(neon_ld4_b, neon_deinterleave, 4, 8)
+DO_NEON_LDST(neon_ld4_h, neon_deinterleave, 4, 16)
+DO_NEON_LDST(neon_ld4_s, neon_deinterleave, 4, 32)
+DO_NEON_LDST(neon_st2_b, neon_interleave, 2, 8)
+DO_NEON_LDST(neon_st2_h, neon_interleave, 2, 16)
+DO_NEON_LDST(neon_st2_s, neon_interleave, 2, 32)
+DO_NEON_LDST(neon_st4_b, neon_interleave, 4, 8)
+DO_NEON_LDST(neon_st4_h, neon_interleave, 4, 16)
+DO_NEON_LDST(neon_st4_s, neon_interleave, 4, 32)
+#endif
+
+#ifdef __x86_64__
+/* desc is as for the neon_tbl helper. */
+static uint64_t __attribute__((target("ssse3")))
+neon_tbl_ssse3(CPUARMState *env, uint32_t desc, uint64_t ireg, uint64_t def)
+{
+    int len = (desc & 3) + 1, reg = desc >> 2;
+    __m128i idx = _mm_cvtsi64_si128(ireg);
+    __m128i max = _mm_set1_epi8(len * 8 - 1);
+    __m128i in_range = _mm_cmpeq_epi8(_mm_min_epu8(idx, max), idx);
+    __m128i t, r;
+
+    /* pshufb gives 0 for indexes with bit 7 set: make that all from 16. */
+    t = _mm_loadl_epi64((void *)aa32_vfp_dreg(env, reg));
+    if (len > 1) {
+        t = _mm_unpacklo_epi64(t, _mm_loadl_epi64((void *)
+                                      aa32_vfp_dreg(env, reg + 1)));
+    }
+    r = _mm_shuffle_epi8(t, _mm_adds_epu8(idx, _mm_set1_epi8(0x70)));
+    if (len > 2) {
+        t = _mm_loadl_epi64((void *)aa32_vfp_dreg(env, reg + 2));
+        if (len > 3) {
+            t = _mm_unpacklo_epi64(t, _mm_loadl_epi64((void *)
+                                          aa32_vfp_dreg(env, reg + 3)));
+        }
+        /* Indexes below 16 wrap around to have bit 7 set. */
+        idx = _mm_sub_epi8(idx, _mm_set1_epi8(16));
+        idx = _mm_adds_epu8(idx, _mm_set1_epi8(0x70));
+        r = _mm_or_si128(r, _mm_shuffle_epi8(t, idx));
+    }
+    r = _mm_or_si128(_mm_and_si128(in_range, r),
+                     _mm_andnot_si128(in_range, _mm_cvtsi64_si128(def)));
+    return _mm_cvtsi128_si64(r);
+}
+#endif
+
+/* desc is the number of table registers minus 1 in [1:0], and the first. */
+uint64_t HELPER(neon_tbl)(CPUARMState *env, uint32_t desc,
+                          uint64_t ireg, uint64_t def)
+{
+    uint32_t maxindex = ((desc & 3) + 1) * 8;
+    uint32_t base_reg = desc >> 2;
+    uint64_t val = 0;
+
+#ifdef __x86_64__
+    if (likely(__builtin_cpu_supports("ssse3"))) {
+        return neon_tbl_ssse3(env, desc, ireg, def);
+    }
+#endif
+
+    for (int shift = 0; shift < 64; shift += 8) {
+        uint32_t index = (ireg >> shift) & 0xff;
+        uint64_t src = def >> shift;
+
+        if (index < maxindex) {
+            src = *aa32_vfp_dreg(env, base_reg + (index >> 3));
+            src >>= (index & 7) << 3;
+        }
+        val |= (src & 0xff) << shift;
+    }
+    return val;
 }
