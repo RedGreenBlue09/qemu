@@ -26,6 +26,7 @@
 #include "qemu/osdep.h"
 #include "qemu/module.h"
 #include "qemu/cutils.h"
+#include "qemu/main-loop.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include "ui/sdl2.h"
@@ -57,6 +58,7 @@ static bool guest_cursor;
 static int guest_x, guest_y;
 static SDL_Cursor *guest_sprite;
 static Notifier mouse_mode_notifier;
+static QEMUBH *mouse_mode_bh;
 
 #define SDL2_REFRESH_INTERVAL_BUSY 10
 #define SDL2_MAX_IDLE_COUNT (2 * GUI_REFRESH_INTERVAL_DEFAULT \
@@ -296,7 +298,7 @@ static void absolute_mouse_grab(struct sdl2_console *scon)
     }
 }
 
-static void sdl_mouse_mode_change(Notifier *notify, void *data)
+static void sdl_mouse_mode_bh(void *opaque)
 {
     if (qemu_input_is_absolute(sdl2_console[0].dcl.con)) {
         if (!absolute_enabled) {
@@ -310,6 +312,17 @@ static void sdl_mouse_mode_change(Notifier *notify, void *data)
         }
         absolute_enabled = 0;
     }
+}
+
+static void sdl_mouse_mode_change(Notifier *notify, void *data)
+{
+    /*
+     * This can be called from a vCPU thread, e.g. when the guest configures a
+     * USB tablet. Windows can only be changed from the main thread: on a
+     * Windows host, SDL_SetWindowTitle() from another thread waits for the
+     * main thread, which can in turn be waiting for the BQL held here.
+     */
+    qemu_bh_schedule(mouse_mode_bh);
 }
 
 static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
@@ -797,6 +810,7 @@ static void sdl_cleanup(void)
     }
 
     qemu_remove_mouse_mode_change_notifier(&mouse_mode_notifier);
+    g_clear_pointer(&mouse_mode_bh, qemu_bh_delete);
 
     for (i = 0; i < sdl2_num_outputs; i++) {
         qemu_console_unregister_listener(&sdl2_console[i].dcl);
@@ -1004,6 +1018,7 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
         SDL_SetWindowIcon(sdl2_console[0].real_window, icon);
     }
 
+    mouse_mode_bh = qemu_bh_new(sdl_mouse_mode_bh, NULL);
     mouse_mode_notifier.notify = sdl_mouse_mode_change;
     qemu_add_mouse_mode_change_notifier(&mouse_mode_notifier);
 
