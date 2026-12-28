@@ -115,6 +115,10 @@ void sdl2_gl_refresh(DisplayChangeListener *dcl)
 
     assert(scon->opengl);
 
+    if (sdl2_in_modal_loop()) {
+        return;
+    }
+
     qemu_console_hw_update(dcl->con);
     if (scon->updates && scon->real_window) {
         scon->updates = 0;

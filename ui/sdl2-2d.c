@@ -129,6 +129,10 @@ void sdl2_2d_refresh(DisplayChangeListener *dcl)
     struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
 
     assert(!scon->opengl);
+    if (sdl2_in_modal_loop()) {
+        return;
+    }
+
     qemu_console_hw_update(dcl->con);
     sdl2_poll_events(scon);
 }

@@ -27,6 +27,8 @@
 #include "qemu/module.h"
 #include "qemu/cutils.h"
 #include "qemu/main-loop.h"
+#include "qemu/rcu.h"
+#include "qemu/thread.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include "ui/sdl2.h"
@@ -71,6 +73,91 @@ static QEMUBH *mouse_mode_bh;
 
 static void sdl_update_caption(struct sdl2_console *scon);
 
+/*
+ * Whether the main thread is in a modal loop of the host, in which case it
+ * can't process SDL events and nobody else may use SDL.
+ */
+static bool sdl_modal;
+
+bool sdl2_in_modal_loop(void)
+{
+    return sdl_modal;
+}
+
+#ifdef CONFIG_WIN32
+/*
+ * Windows handles a click on the title bar or the window menu in a modal loop
+ * of its own, within the window procedure, which only returns when the user
+ * is done. SDL calls that from its event polling, so without the following
+ * the guest would stop: the main thread holds the BQL, and also runs the
+ * timers. Let another thread stand in for the main loop during that time.
+ */
+static WNDPROC sdl_wndproc;
+static QemuSemaphore sdl_modal_sem;
+
+static void *sdl_modal_main_loop(void *opaque)
+{
+    rcu_register_thread();
+    bql_lock();
+    while (sdl_modal) {
+        main_loop_wait(false);
+    }
+    bql_unlock();
+    rcu_unregister_thread();
+    qemu_sem_post(&sdl_modal_sem);
+    return NULL;
+}
+
+static LRESULT CALLBACK sdl_modal_wndproc(HWND hwnd, UINT msg,
+                                          WPARAM wparam, LPARAM lparam)
+{
+    QemuThread thread;
+    LRESULT ret;
+
+    /* The BQL is not held in nested calls, nor when SDL is not polling. */
+    if ((msg != WM_NCLBUTTONDOWN && msg != WM_NCRBUTTONDOWN &&
+         msg != WM_NCRBUTTONUP && msg != WM_SYSCOMMAND) || !bql_locked()) {
+        return CallWindowProcW(sdl_wndproc, hwnd, msg, wparam, lparam);
+    }
+
+    sdl_modal = true;
+    qemu_thread_create(&thread, "sdl-modal", sdl_modal_main_loop, NULL,
+                       QEMU_THREAD_DETACHED);
+    bql_unlock();
+
+    ret = CallWindowProcW(sdl_wndproc, hwnd, msg, wparam, lparam);
+
+    bql_lock();
+    sdl_modal = false;
+    qemu_notify_event();
+    bql_unlock();
+    qemu_sem_wait(&sdl_modal_sem);
+    bql_lock();
+
+    /* This may have been skipped meanwhile. */
+    qemu_bh_schedule(mouse_mode_bh);
+    return ret;
+}
+
+static void sdl_modal_hook_window(SDL_Window *window)
+{
+    SDL_SysWMinfo info;
+
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(window, &info) ||
+        info.subsystem != SDL_SYSWM_WINDOWS) {
+        return;
+    }
+    if (!sdl_wndproc) {
+        qemu_sem_init(&sdl_modal_sem, 0);
+    }
+    /* SDL uses the same procedure for all windows. */
+    sdl_wndproc = (WNDPROC)SetWindowLongPtrW(info.info.win.window,
+                                             GWLP_WNDPROC,
+                                             (LONG_PTR)sdl_modal_wndproc);
+}
+#endif
+
 static struct sdl2_console *get_scon_from_window(uint32_t window_id)
 {
     int i;
@@ -110,6 +197,9 @@ void sdl2_window_create(struct sdl2_console *scon)
                                          surface_width(scon->surface),
                                          surface_height(scon->surface),
                                          flags);
+#ifdef CONFIG_WIN32
+    sdl_modal_hook_window(scon->real_window);
+#endif
     if (scon->opengl) {
         const char *driver = "opengl";
 
@@ -300,6 +390,9 @@ static void absolute_mouse_grab(struct sdl2_console *scon)
 
 static void sdl_mouse_mode_bh(void *opaque)
 {
+    if (sdl2_in_modal_loop()) {
+        return;
+    }
     if (qemu_input_is_absolute(sdl2_console[0].dcl.con)) {
         if (!absolute_enabled) {
             absolute_enabled = 1;
