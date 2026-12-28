@@ -391,17 +391,22 @@ static void contextidr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                              uint64_t value)
 {
     ARMCPU *cpu = env_archcpu(env);
+    bool asid_change = extract32(raw_read(env, ri) ^ value, 0, 8);
 
-    if (raw_read(env, ri) != value && !arm_feature(env, ARM_FEATURE_PMSA)
+    raw_write(env, ri, value);
+    if (asid_change && !arm_feature(env, ARM_FEATURE_PMSA)
         && !extended_addresses_enabled(env)) {
         /*
          * For VMSA (when not using the LPAE long descriptor page table
          * format) this register includes the ASID, so do a TLB flush.
          * For PMSA it is purely a process ID and no action is needed.
+         * Code can have been looked up in both security states.
          */
-        tlb_flush(CPU(cpu));
+        uint32_t key = extract32(env->cp15.contextidr_ns, 0, 8) |
+                       extract32(env->cp15.contextidr_s, 0, 8) << 8;
+
+        tlb_flush_for_asid(CPU(cpu), key);
     }
-    raw_write(env, ri, value);
 }
 
 int alle1_tlbmask(CPUARMState *env)

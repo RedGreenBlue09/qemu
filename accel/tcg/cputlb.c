@@ -156,9 +156,18 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
         return;
     }
 
+    if ((page_addr & jc->large_page_mask) == jc->large_page_addr) {
+        /* This may be about all of a large page. */
+        tcg_flush_jmp_cache(cpu);
+        return;
+    }
+
     i0 = tb_jmp_cache_hash_page(page_addr);
-    for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
-        qatomic_set(&jc->array[i0 + i].tb, NULL);
+    for (i = 0; i < TB_JMP_CACHE_SPACES; i++) {
+        if (jc->space[i].valid) {
+            memset(&jc->spaces[i][i0], 0,
+                   TB_JMP_PAGE_SIZE * sizeof(jc->spaces[i][0]));
+        }
     }
 }
 
@@ -367,9 +376,10 @@ static void flush_all_helper(CPUState *src, run_on_cpu_func fn,
     }
 }
 
-static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+static void tlb_flush_by_mmuidx_work(CPUState *cpu, MMUIdxMap asked,
+                                     bool flush_jmp_cache)
 {
-    MMUIdxMap asked = data.host_int;
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
     MMUIdxMap all_dirty, work, to_clean;
     int64_t now = get_clock_realtime();
 
@@ -391,7 +401,14 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
 
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
-    tcg_flush_jmp_cache(cpu);
+    if (flush_jmp_cache) {
+        tcg_flush_jmp_cache(cpu);
+        if (jc && !all_dirty) {
+            /* Large pages will be recorded again when refilling the TLB. */
+            jc->large_page_addr = -1;
+            jc->large_page_mask = -1;
+        }
+    }
 
     if (to_clean == ALL_MMUIDX_BITS) {
         qatomic_set(&cpu->neg.tlb.c.full_flush_count,
@@ -405,6 +422,19 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
                         ctpop16(asked & ~to_clean));
         }
     }
+}
+
+static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+{
+    tlb_flush_by_mmuidx_work(cpu, data.host_int, true);
+}
+
+void tlb_flush_for_asid(CPUState *cpu, uint32_t key)
+{
+    assert_cpu_is_self(cpu);
+
+    tlb_flush_by_mmuidx_work(cpu, ALL_MMUIDX_BITS, false);
+    tb_jmp_cache_set_space(cpu, key);
 }
 
 void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
@@ -974,10 +1004,10 @@ static void tlb_set_dirty(CPUState *cpu, vaddr addr)
 
 /* Our TLB does not support large pages, so remember the area covered by
    large pages and trigger a full TLB flush if these are invalidated.  */
-static void tlb_add_large_page(CPUState *cpu, int mmu_idx,
+static void tlb_add_large_page(vaddr *large_page_addr, vaddr *large_page_mask,
                                vaddr addr, uint64_t size)
 {
-    vaddr lp_addr = cpu->neg.tlb.d[mmu_idx].large_page_addr;
+    vaddr lp_addr = *large_page_addr;
     vaddr lp_mask = ~(size - 1);
 
     if (lp_addr == (vaddr)-1) {
@@ -987,13 +1017,13 @@ static void tlb_add_large_page(CPUState *cpu, int mmu_idx,
         /* Extend the existing region to include the new page.
            This is a compromise between unnecessary flushes and
            the cost of maintaining a full variable size TLB.  */
-        lp_mask &= cpu->neg.tlb.d[mmu_idx].large_page_mask;
+        lp_mask &= *large_page_mask;
         while (((lp_addr ^ addr) & lp_mask) != 0) {
             lp_mask <<= 1;
         }
     }
-    cpu->neg.tlb.d[mmu_idx].large_page_addr = lp_addr & lp_mask;
-    cpu->neg.tlb.d[mmu_idx].large_page_mask = lp_mask;
+    *large_page_addr = lp_addr & lp_mask;
+    *large_page_mask = lp_mask;
 }
 
 static inline void tlb_set_compare(CPUTLBEntryFull *full, CPUTLBEntry *ent,
@@ -1042,7 +1072,12 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
         sz = TARGET_PAGE_SIZE;
     } else {
         sz = (hwaddr)1 << full->lg_page_size;
-        tlb_add_large_page(cpu, mmu_idx, addr, sz);
+        tlb_add_large_page(&cpu->neg.tlb.d[mmu_idx].large_page_addr,
+                           &cpu->neg.tlb.d[mmu_idx].large_page_mask, addr, sz);
+        if (full->prot & PAGE_EXEC) {
+            tlb_add_large_page(&cpu->tb_jmp_cache->large_page_addr,
+                               &cpu->tb_jmp_cache->large_page_mask, addr, sz);
+        }
     }
     addr_page = addr & TARGET_PAGE_MASK;
     paddr_page = full->phys_addr & TARGET_PAGE_MASK;

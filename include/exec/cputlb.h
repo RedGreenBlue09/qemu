@@ -127,6 +127,20 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr);
 void tlb_flush(CPUState *cpu);
 
 /**
+ * tlb_flush_for_asid:
+ * @cpu: CPU that changes to another address space
+ * @key: identifies the address space
+ *
+ * Flush the entire TLB for the specified CPU for a change of the ASID, or
+ * whatever else @key stands for. This is as tlb_flush(), but it keeps what is
+ * known about the code of recently used address spaces. The guest must
+ * therefore explicitly flush, with any other function here, whatever it
+ * changes in the mapping of an address space, as it does for a real CPU which
+ * tags its TLB entries.
+ */
+void tlb_flush_for_asid(CPUState *cpu, uint32_t key);
+
+/**
  * tlb_flush_all_cpus_synced:
  * @cpu: src CPU of the flush
  *
@@ -234,6 +248,9 @@ static inline void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr)
 {
 }
 static inline void tlb_flush(CPUState *cpu)
+{
+}
+static inline void tlb_flush_for_asid(CPUState *cpu, uint32_t key)
 {
 }
 static inline void tlb_flush_all_cpus_synced(CPUState *src_cpu)

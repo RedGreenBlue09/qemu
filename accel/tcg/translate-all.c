@@ -632,7 +632,45 @@ void tcg_flush_jmp_cache(CPUState *cpu)
         return;
     }
 
-    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
-        qatomic_set(&jc->array[i].tb, NULL);
+    memset(jc->array, 0, sizeof(jc->spaces[0]));
+    for (int i = 0; i < TB_JMP_CACHE_SPACES; i++) {
+        jc->space[i].valid = i == jc->current;
     }
+}
+
+CPUJumpCache *tb_jmp_cache_new(void)
+{
+    CPUJumpCache *jc = g_new0(CPUJumpCache, 1);
+
+    jc->array = jc->spaces[0];
+    jc->space[0].valid = true;
+    jc->large_page_addr = -1;
+    jc->large_page_mask = -1;
+    return jc;
+}
+
+void tb_jmp_cache_set_space(CPUState *cpu, uint32_t key)
+{
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    unsigned i;
+
+    /* As above */
+    if (unlikely(jc == NULL)) {
+        return;
+    }
+
+    for (i = 0; i < TB_JMP_CACHE_SPACES; i++) {
+        if (jc->space[i].valid && jc->space[i].key == key) {
+            break;
+        }
+    }
+    if (i == TB_JMP_CACHE_SPACES) {
+        i = jc->next_victim;
+        jc->next_victim = (i + 1) % TB_JMP_CACHE_SPACES;
+        memset(jc->spaces[i], 0, sizeof(jc->spaces[i]));
+        jc->space[i].valid = true;
+        jc->space[i].key = key;
+    }
+    jc->current = i;
+    jc->array = jc->spaces[i];
 }
