@@ -96,6 +96,9 @@ struct TranslationBlock {
     uint16_t size;
     uint16_t icount;
 
+    /* The MMU index for fetching the code, implied by flags (system mode) */
+    uint8_t mmu_idx;
+
     struct tb_tc tc;
 
     /*

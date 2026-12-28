@@ -191,6 +191,8 @@ struct PageDesc {
     QemuSpin lock;
     /* list of TBs intersecting this ram page */
     uintptr_t first_tb;
+    /* The TBs by the address they start at; see tb_code_table() */
+    uint32_t *code_table;
 };
 
 void page_table_config_init(void)
@@ -271,6 +273,24 @@ static PageDesc *page_find_alloc(tb_page_addr_t index, bool alloc)
 static inline PageDesc *page_find(tb_page_addr_t index)
 {
     return page_find_alloc(index, false);
+}
+
+uint32_t *tb_code_table(tb_page_addr_t phys_pc, unsigned code_align_bits)
+{
+    PageDesc *pd = page_find_alloc(phys_pc >> TARGET_PAGE_BITS, true);
+    uint32_t *table = qatomic_rcu_read(&pd->code_table);
+
+    if (unlikely(table == NULL)) {
+        uint32_t *existing;
+
+        table = g_new0(uint32_t, TARGET_PAGE_SIZE >> code_align_bits);
+        existing = qatomic_cmpxchg(&pd->code_table, NULL, table);
+        if (unlikely(existing)) {
+            g_free(table);
+            table = existing;
+        }
+    }
+    return table;
 }
 
 /**
@@ -672,6 +692,9 @@ static void tb_remove_all_1(int level, void **lp)
         for (i = 0; i < V_L2_SIZE; ++i) {
             page_lock(&pd[i]);
             pd[i].first_tb = (uintptr_t)NULL;
+            /* The jump caches of all CPUs have been flushed already */
+            g_free(pd[i].code_table);
+            pd[i].code_table = NULL;
             page_unlock(&pd[i]);
         }
     } else {

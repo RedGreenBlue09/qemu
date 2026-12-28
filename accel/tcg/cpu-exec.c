@@ -23,6 +23,7 @@
 #include "qapi/type-helpers.h"
 #include "hw/core/cpu.h"
 #include "accel/tcg/cpu-loop.h"
+#include "accel/tcg/cpu-mmu-index.h"
 #include "accel/tcg/cpu-ops.h"
 #include "accel/tcg/helper-retaddr.h"
 #include "trace.h"
@@ -195,73 +196,176 @@ static bool tb_lookup_cmp(const void *p, const void *d)
     return false;
 }
 
-static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
+static TranslationBlock *tb_htable_lookup(CPUState *cpu, const TCGTBCPUState *s,
+                                          tb_page_addr_t phys_pc)
 {
-    tb_page_addr_t phys_pc;
     struct tb_desc desc;
     uint32_t h;
 
-    desc.s = s;
+    desc.s = *s;
     desc.env = cpu_env(cpu);
-    phys_pc = get_page_addr_code(desc.env, s.pc);
+    desc.page_addr0 = phys_pc;
+    h = tb_hash_func(phys_pc, (s->cflags & CF_PCREL ? 0 : s->pc),
+                     s->flags, s->cs_base, s->cflags);
+    return qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);
+}
+
+static inline bool tb_matches(const TranslationBlock *tb,
+                              const TCGTBCPUState *s)
+{
+    return tb->cs_base == s->cs_base &&
+           tb->flags == s->flags &&
+           tb_cflags(tb) == s->cflags;
+}
+
+#ifdef CONFIG_USER_ONLY
+
+static inline TranslationBlock *tb_jmp_cache_find(CPUState *cpu,
+                                                  const TCGTBCPUState *s)
+{
+    uint32_t hash = tb_jmp_cache_hash_func(s->pc);
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    TranslationBlock *tb = jc->array[hash].tb;
+
+    if (likely(tb && jc->array[hash].pc == s->pc && tb_matches(tb, s))) {
+        return tb;
+    }
+    return NULL;
+}
+
+static void tb_jmp_cache_add(CPUState *cpu, const TCGTBCPUState *s,
+                             TranslationBlock *tb)
+{
+    uint32_t hash = tb_jmp_cache_hash_func(s->pc);
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+
+    jc->array[hash].pc = s->pc;
+    jc->array[hash].tb = tb;
+}
+
+static TranslationBlock *tb_lookup_slow(CPUState *cpu, const TCGTBCPUState *s)
+{
+    tb_page_addr_t phys_pc = get_page_addr_code(cpu_env(cpu), s->pc);
+    TranslationBlock *tb;
+
     if (phys_pc == -1) {
         return NULL;
     }
-    desc.page_addr0 = phys_pc;
-    h = tb_hash_func(phys_pc, (s.cflags & CF_PCREL ? 0 : s.pc),
-                     s.flags, s.cs_base, s.cflags);
-    return qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);
+    tb = tb_htable_lookup(cpu, s, phys_pc);
+    if (tb) {
+        tb_jmp_cache_add(cpu, s, tb);
+    }
+    return tb;
 }
+
+#else
+
+static inline uint32_t *tb_code_slot(const CPUJumpCache *jc, uint32_t *table,
+                                     vaddr pc)
+{
+    return &table[(pc & ~TARGET_PAGE_MASK) >> jc->code_align_bits];
+}
+
+static inline TranslationBlock *tb_jmp_cache_find(CPUState *cpu,
+                                                  const TCGTBCPUState *s)
+{
+    const CPUJumpCache *jc = cpu->tb_jmp_cache;
+    const CPUJumpCacheEntry *e = &jc->array[tb_jmp_cache_hash_page(s->pc)];
+    /* Pairs with qatomic_store_release() in tb_jmp_cache_add() */
+    uint32_t offset = qatomic_load_acquire(tb_code_slot(jc, e->table, s->pc));
+    TranslationBlock *tb = (TranslationBlock *)(jc->tb_base + offset);
+
+    /*
+     * The entry may be for another page, but the TB is valid memory anyway.
+     * That the flags match implies that the MMU index is that of the TB.
+     */
+    if (likely(offset && tb_matches(tb, s) &&
+               e->tag == tb_jmp_cache_tag(jc, s->pc, tb->mmu_idx) &&
+               (tb_cflags(tb) & CF_PCREL || tb->pc == s->pc))) {
+        return tb;
+    }
+    return NULL;
+}
+
+static void tb_jmp_cache_add(CPUState *cpu, const TCGTBCPUState *s,
+                             TranslationBlock *tb)
+{
+    const CPUJumpCache *jc = cpu->tb_jmp_cache;
+    tb_page_addr_t phys_pc = tb_page_addr0(tb);
+    uintptr_t offset = (uintptr_t)tb - jc->tb_base;
+
+    /*
+     * Slots depend on the physical address of the first page only, so leave
+     * out TBs for which that isn't sufficient. Also leave out the ones for
+     * special purposes, to not replace those which are used normally.
+     */
+    if (phys_pc == -1 || tb_page_addr1(tb) != -1 ||
+        (s->pc & ((1 << jc->code_align_bits) - 1)) ||
+        (tb_cflags(tb) & (CF_COUNT_MASK | CF_SINGLE_STEP | CF_NOIRQ |
+                          CF_STEP_ATOMIC))) {
+        return;
+    }
+
+    assert(offset && offset <= UINT32_MAX);
+    qatomic_store_release(tb_code_slot(jc, tb_code_table(phys_pc,
+                                                         jc->code_align_bits),
+                                       s->pc), offset);
+}
+
+static TranslationBlock *tb_lookup_slow(CPUState *cpu, const TCGTBCPUState *s)
+{
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    tb_page_addr_t phys_pc = get_page_addr_code(cpu_env(cpu), s->pc);
+    CPUJumpCacheEntry *e;
+    TranslationBlock *tb;
+
+    if (phys_pc == -1) {
+        return NULL;
+    }
+
+    /* The page may not have been looked up yet, unlike the TB. */
+    e = &jc->array[tb_jmp_cache_hash_page(s->pc)];
+    e->table = tb_code_table(phys_pc, jc->code_align_bits);
+    e->tag = tb_jmp_cache_tag(jc, s->pc & TARGET_PAGE_MASK,
+                              cpu_mmu_index(cpu, true));
+    tb = tb_jmp_cache_find(cpu, s);
+    if (tb) {
+        return tb;
+    }
+
+    tb = tb_htable_lookup(cpu, s, phys_pc);
+    if (tb) {
+        tb_jmp_cache_add(cpu, s, tb);
+    }
+    return tb;
+}
+
+#endif /* CONFIG_USER_ONLY */
 
 /**
  * tb_lookup:
  * @cpu: CPU that will execute the returned translation block
- * @pc: guest PC
- * @cs_base: arch-specific value associated with translation block
- * @flags: arch-specific translation block flags
- * @cflags: CF_* flags
+ * @s: guest PC, architecture specific state and CF_* flags of the TB
  *
- * Look up a translation block inside the QHT using @pc, @cs_base, @flags and
- * @cflags. Uses @cpu's tb_jmp_cache. Might cause an exception, so have a
- * longjmp destination ready.
+ * Look up a translation block using @s, which is passed by reference because
+ * the host stalls when copying what has just been written. Tries @cpu's
+ * tb_jmp_cache, then the QHT. Might cause an exception, so have a longjmp
+ * destination ready.
  *
  * Returns: an existing translation block or NULL.
  */
-static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
+static inline TranslationBlock *tb_lookup(CPUState *cpu,
+                                          const TCGTBCPUState *s)
 {
     TranslationBlock *tb;
-    CPUJumpCache *jc;
-    uint32_t hash;
 
     /* we should never be trying to look up an INVALID tb */
-    tcg_debug_assert(!(s.cflags & CF_INVALID));
+    tcg_debug_assert(!(s->cflags & CF_INVALID));
 
-    hash = tb_jmp_cache_hash_func(s.pc);
-    jc = cpu->tb_jmp_cache;
-
-    tb = qatomic_read(&jc->array[hash].tb);
-    if (likely(tb &&
-               jc->array[hash].pc == s.pc &&
-               tb->cs_base == s.cs_base &&
-               tb->flags == s.flags &&
-               tb_cflags(tb) == s.cflags)) {
-        goto hit;
+    tb = tb_jmp_cache_find(cpu, s);
+    if (unlikely(tb == NULL)) {
+        tb = tb_lookup_slow(cpu, s);
     }
-
-    tb = tb_htable_lookup(cpu, s);
-    if (tb == NULL) {
-        return NULL;
-    }
-
-    jc->array[hash].pc = s.pc;
-    qatomic_set(&jc->array[hash].tb, tb);
-
-hit:
-    /*
-     * As long as tb is not NULL, the contents are consistent.  Therefore,
-     * the virtual PC has to match for non-CF_PCREL translations.
-     */
-    assert((tb_cflags(tb) & CF_PCREL) || tb->pc == s.pc);
     return tb;
 }
 
@@ -395,7 +499,7 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
         cpu_loop_exit(cpu);
     }
 
-    tb = tb_lookup(cpu, s);
+    tb = tb_lookup(cpu, &s);
     if (tb == NULL) {
         return tcg_code_gen_epilogue;
     }
@@ -577,7 +681,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
          * Any breakpoint for this insn will have been recognized earlier.
          */
 
-        tb = tb_lookup(cpu, s);
+        tb = tb_lookup(cpu, &s);
         if (tb == NULL) {
             mmap_lock();
             tb = tb_gen_code(cpu, s);
@@ -977,23 +1081,13 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 break;
             }
 
-            tb = tb_lookup(cpu, s);
+            tb = tb_lookup(cpu, &s);
             if (tb == NULL) {
-                CPUJumpCache *jc;
-                uint32_t h;
-
                 mmap_lock();
                 tb = tb_gen_code(cpu, s);
                 mmap_unlock();
 
-                /*
-                 * We add the TB in the virtual pc hash table
-                 * for the fast lookup
-                 */
-                h = tb_jmp_cache_hash_func(s.pc);
-                jc = cpu->tb_jmp_cache;
-                jc->array[h].pc = s.pc;
-                qatomic_set(&jc->array[h].tb, tb);
+                tb_jmp_cache_add(cpu, &s, tb);
             }
 
 #ifndef CONFIG_USER_ONLY
@@ -1081,7 +1175,7 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
         tcg_target_initialized = true;
     }
 
-    cpu->tb_jmp_cache = tb_jmp_cache_new();
+    cpu->tb_jmp_cache = tb_jmp_cache_new(cpu);
     tlb_init(cpu);
 #ifndef CONFIG_USER_ONLY
     tcg_iommu_init_notifier_list(cpu);

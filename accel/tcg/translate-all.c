@@ -31,6 +31,7 @@
 #include "exec/icount.h"
 #include "accel/tcg/cpu-loop.h"
 #include "accel/tcg/cpu-ops.h"
+#include "accel/tcg/cpu-mmu-index.h"
 #include "tb-jmp-cache.h"
 #include "tb-hash.h"
 #include "tb-context.h"
@@ -309,6 +310,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     tb->cs_base = s.cs_base;
     tb->flags = s.flags;
     tb->cflags = s.cflags;
+#ifndef CONFIG_USER_ONLY
+    tb->mmu_idx = cpu_mmu_index(cpu, true);
+#endif
     tb_set_page_addr0(tb, phys_pc);
     tb_set_page_addr1(tb, -1);
     if (phys_pc != -1) {
@@ -619,6 +623,8 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
 
 #endif /* CONFIG_USER_ONLY */
 
+#ifdef CONFIG_USER_ONLY
+
 /*
  * Called by generic code at e.g. cpu reset after cpu creation,
  * therefore we must be prepared to allocate the jump cache.
@@ -632,18 +638,66 @@ void tcg_flush_jmp_cache(CPUState *cpu)
         return;
     }
 
-    memset(jc->array, 0, sizeof(jc->spaces[0]));
+    memset(jc->array, 0, sizeof(jc->array));
+}
+
+CPUJumpCache *tb_jmp_cache_new(CPUState *cpu)
+{
+    return g_new0(CPUJumpCache, 1);
+}
+
+#else
+
+/* Used for pages which haven't been looked up, so it never has any TBs. */
+static uint32_t *empty_code_table;
+
+static void tb_jmp_cache_clear_space(CPUJumpCache *jc, unsigned space)
+{
+    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+        jc->spaces[space][i].table = empty_code_table;
+    }
+}
+
+/*
+ * Called by generic code at e.g. cpu reset after cpu creation,
+ * therefore we must be prepared to allocate the jump cache.
+ */
+void tcg_flush_jmp_cache(CPUState *cpu)
+{
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+
+    /* During early initialization, the cache may not yet be allocated. */
+    if (unlikely(jc == NULL)) {
+        return;
+    }
+
+    tb_jmp_cache_clear_space(jc, jc->current);
     for (int i = 0; i < TB_JMP_CACHE_SPACES; i++) {
         jc->space[i].valid = i == jc->current;
     }
 }
 
-CPUJumpCache *tb_jmp_cache_new(void)
+CPUJumpCache *tb_jmp_cache_new(CPUState *cpu)
 {
     CPUJumpCache *jc = g_new0(CPUJumpCache, 1);
 
+    /* CPUs are realized with the BQL held */
+    if (!empty_code_table) {
+        empty_code_table = g_new0(uint32_t, TARGET_PAGE_SIZE);
+    }
+
+    jc->code_align_bits = cpu->cc->tcg_ops->code_align_bits;
+    assert(jc->code_align_bits <= TB_JMP_CACHE_MAX_ALIGN_BITS);
+    assert(NB_MMU_MODES << TB_JMP_CACHE_MAX_ALIGN_BITS <= TARGET_PAGE_SIZE);
+    jc->tag_mask = TARGET_PAGE_MASK | ((1 << jc->code_align_bits) - 1);
+    /* The epilogue comes before all TBs, thus no TB has offset 0. */
+    jc->tb_base = (uintptr_t)tcg_splitwx_to_rw(tcg_code_gen_epilogue);
+
     jc->array = jc->spaces[0];
     jc->space[0].valid = true;
+    for (int i = 0; i < TB_JMP_CACHE_SPACES; i++) {
+        tb_jmp_cache_clear_space(jc, i);
+    }
     jc->large_page_addr = -1;
     jc->large_page_mask = -1;
     return jc;
@@ -667,10 +721,12 @@ void tb_jmp_cache_set_space(CPUState *cpu, uint32_t key)
     if (i == TB_JMP_CACHE_SPACES) {
         i = jc->next_victim;
         jc->next_victim = (i + 1) % TB_JMP_CACHE_SPACES;
-        memset(jc->spaces[i], 0, sizeof(jc->spaces[i]));
+        tb_jmp_cache_clear_space(jc, i);
         jc->space[i].valid = true;
         jc->space[i].key = key;
     }
     jc->current = i;
     jc->array = jc->spaces[i];
 }
+
+#endif /* CONFIG_USER_ONLY */

@@ -41,6 +41,12 @@ struct TCGCPUOps {
     bool precise_smc;
 
     /**
+     * @code_align_bits: log2 of the alignment of instructions, at most 2.
+     *                   Makes the tables for finding TBs smaller.
+     */
+    uint8_t code_align_bits;
+
+    /**
      * @guest_default_memory_order: default barrier that is required
      *                              for the guest memory ordering.
      */

@@ -166,8 +166,8 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
     i0 = tb_jmp_cache_hash_page(page_addr);
     for (i = 0; i < TB_JMP_CACHE_SPACES; i++) {
         if (jc->space[i].valid) {
-            memset(&jc->spaces[i][i0], 0,
-                   TB_JMP_PAGE_SIZE * sizeof(jc->spaces[i][0]));
+            /* Not a valid tag: the bits above the MMU index are never set */
+            jc->spaces[i][i0].tag = -1;
         }
     }
 }
@@ -756,11 +756,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
-    /*
-     * Discard jump cache entries for any tb which might potentially
-     * overlap the flushed page, which includes the previous.
-     */
-    tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
+    /* TBs which span two pages are never in the jump cache. */
     tb_jmp_cache_clear_page(cpu, addr);
 }
 
@@ -959,12 +955,8 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
         return;
     }
 
-    /*
-     * Discard jump cache entries for any tb which might potentially
-     * overlap the flushed pages, which includes the previous.
-     */
-    d.addr -= TARGET_PAGE_SIZE;
-    for (vaddr i = 0, n = d.len / TARGET_PAGE_SIZE + 1; i < n; i++) {
+    /* TBs which span two pages are never in the jump cache. */
+    for (vaddr i = 0, n = d.len / TARGET_PAGE_SIZE; i < n; i++) {
         tb_jmp_cache_clear_page(cpu, d.addr);
         d.addr += TARGET_PAGE_SIZE;
     }

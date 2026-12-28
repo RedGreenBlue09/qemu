@@ -2585,6 +2585,7 @@ static vaddr aprofile_pointer_wrap(CPUState *cs, int mmu_idx,
 
 static const TCGCPUOps arm_tcg_ops = {
     .mttcg_supported = true,
+    .code_align_bits = 1,
     /* ARM processors have a weak memory model */
     .guest_default_memory_order = 0,
 
