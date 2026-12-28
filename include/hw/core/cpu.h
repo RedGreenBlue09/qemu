@@ -308,6 +308,8 @@ typedef struct CPUTLBCommon {
      * Protected by tlb_c.lock.
      */
     MMUIdxMap dirty;
+    /* Flushes requested by other CPUs, see tlb_shootdown() */
+    struct TLBShootdown *shootdown;
     /*
      * Statistics.  These are not lock protected, but are read and
      * written atomically.  This allows the monitor to print a snapshot

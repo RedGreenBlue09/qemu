@@ -142,4 +142,17 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr);
 
 void tcg_get_stats(AccelState *accel, GString *buf);
 
+/*
+ * Do the TLB flushes other CPUs have requested. This must be called after
+ * setting cpu->running and before executing code; after interrupting that
+ * with icount_decr, it must be called again before continuing.
+ * Return whether there were any, in which case the next TB must not be linked
+ * to the last one, as the mapping of their page can be different now.
+ */
+#ifdef CONFIG_USER_ONLY
+static inline bool tlb_shootdown_process(CPUState *cpu) { return false; }
+#else
+bool tlb_shootdown_process(CPUState *cpu);
+#endif
+
 #endif

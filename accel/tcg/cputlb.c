@@ -27,6 +27,7 @@
 #include "exec/page-protection.h"
 #include "system/memory.h"
 #include "system/physmem.h"
+#include "system/tcg.h"
 #include "accel/tcg/cpu-ldst-common.h"
 #include "accel/tcg/cpu-mmu-index.h"
 #include "exec/cputlb.h"
@@ -328,12 +329,38 @@ static inline void tlb_n_used_entries_dec(CPUState *cpu, uintptr_t mmu_idx)
     cpu->neg.tlb.d[mmu_idx].n_used_entries--;
 }
 
+#define TLB_SHOOTDOWN_PAGES 16
+
+/* Flushes that other CPUs have requested from a CPU */
+typedef struct TLBShootdown {
+    QemuSpin lock;
+    /* These are protected by the lock. */
+    unsigned nr_pages;
+    struct {
+        vaddr addr;
+        MMUIdxMap idxmap;
+    } page[TLB_SHOOTDOWN_PAGES];
+    MMUIdxMap full;
+    /*
+     * Count of requests, and its value for which all have been completed.
+     * The former is written with the lock held and the latter by the CPU
+     * itself; both are read by other CPUs at any time.
+     */
+    uint32_t requested;
+    uint32_t completed;
+    /* For the requests of this CPU to others: their value of requested */
+    uint32_t *tickets;
+    unsigned nr_tickets;
+} TLBShootdown;
+
 void tlb_init(CPUState *cpu)
 {
     int64_t now = get_clock_realtime();
     int i;
 
     qemu_spin_init(&cpu->neg.tlb.c.lock);
+    cpu->neg.tlb.c.shootdown = g_new0(TLBShootdown, 1);
+    qemu_spin_init(&cpu->neg.tlb.c.shootdown->lock);
 
     /* All tlbs are initialized flushed. */
     cpu->neg.tlb.c.dirty = 0;
@@ -348,6 +375,9 @@ void tlb_destroy(CPUState *cpu)
     int i;
 
     qemu_spin_destroy(&cpu->neg.tlb.c.lock);
+    qemu_spin_destroy(&cpu->neg.tlb.c.shootdown->lock);
+    g_free(cpu->neg.tlb.c.shootdown->tickets);
+    g_free(cpu->neg.tlb.c.shootdown);
     for (i = 0; i < NB_MMU_MODES; i++) {
         CPUTLBDesc *desc = &cpu->neg.tlb.d[i];
         CPUTLBDescFast *fast = cpu_tlb_fast(cpu, i);
@@ -451,11 +481,161 @@ void tlb_flush(CPUState *cpu)
     tlb_flush_by_mmuidx(cpu, ALL_MMUIDX_BITS);
 }
 
+static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu, vaddr addr,
+                                             MMUIdxMap idxmap);
+
+bool tlb_shootdown_process(CPUState *cpu)
+{
+    TLBShootdown *sd = cpu->neg.tlb.c.shootdown, todo;
+
+    if (likely(qatomic_read(&sd->requested) == sd->completed)) {
+        return false;
+    }
+
+    qemu_spin_lock(&sd->lock);
+    todo.requested = sd->requested;
+    todo.full = sd->full;
+    todo.nr_pages = sd->nr_pages;
+    memcpy(todo.page, sd->page, todo.nr_pages * sizeof(todo.page[0]));
+    sd->full = 0;
+    sd->nr_pages = 0;
+    qemu_spin_unlock(&sd->lock);
+
+    if (todo.full) {
+        tlb_flush_by_mmuidx_work(cpu, todo.full, true);
+    }
+    for (unsigned i = 0; i < todo.nr_pages; i++) {
+        MMUIdxMap idxmap = todo.page[i].idxmap & ~todo.full;
+
+        if (idxmap) {
+            tlb_flush_page_by_mmuidx_async_0(cpu, todo.page[i].addr, idxmap);
+        }
+    }
+    /* Pairs with the load in tlb_shootdown_wait() */
+    qatomic_store_release(&sd->completed, todo.requested);
+    return true;
+}
+
+static void tlb_shootdown_nop(CPUState *cpu, run_on_cpu_data data)
+{
+}
+
+/*
+ * Wait until all CPUs have completed the requests in the tickets of @src,
+ * or are not executing code, as they will do so before they start.
+ */
+static bool tlb_shootdown_wait(CPUState *src)
+{
+    TLBShootdown *ssd = src->neg.tlb.c.shootdown;
+    int spins = 4000;
+    CPUState *cpu;
+
+    CPU_FOREACH(cpu) {
+        TLBShootdown *sd = cpu->neg.tlb.c.shootdown;
+
+        if (cpu == src) {
+            continue;
+        }
+        while ((int32_t)(qatomic_load_acquire(&sd->completed) -
+                         ssd->tickets[cpu->cpu_index]) < 0 &&
+               qatomic_read(&cpu->running)) {
+            if (--spins < 0) {
+                return false;
+            }
+            /* The other CPU could be waiting for this one as well. */
+            tlb_shootdown_process(src);
+            cpu_relax();
+        }
+    }
+    return true;
+}
+
+/*
+ * Flush the page at @addr, or everything if @full, on all CPUs, and return
+ * when all of them have done so. @src is the current CPU.
+ *
+ * Shootdowns are frequent in some guests. Therefore this neither needs the
+ * BQL nor wakes up halted CPUs, nor does it stop the others for longer than
+ * the flush takes, all of which queueing work for them would do.
+ *
+ * Return false if that is not possible in the current context.
+ */
+static bool tlb_shootdown(CPUState *src, bool full, vaddr addr,
+                          MMUIdxMap idxmap)
+{
+    TLBShootdown *ssd = src->neg.tlb.c.shootdown;
+    CPUState *cpu;
+
+    /* If holding the BQL, waiting could block the CPUs waited for. */
+    if (!qemu_tcg_mttcg_enabled() || src != current_cpu ||
+        !qatomic_read(&src->running) || bql_locked() ||
+        cpu_in_exclusive_context(src)) {
+        return false;
+    }
+
+    CPU_FOREACH(cpu) {
+        TLBShootdown *sd = cpu->neg.tlb.c.shootdown;
+
+        if (cpu == src) {
+            continue;
+        }
+        if (unlikely(cpu->cpu_index >= ssd->nr_tickets)) {
+            ssd->nr_tickets = cpu->cpu_index + 1;
+            ssd->tickets = g_renew(uint32_t, ssd->tickets, ssd->nr_tickets);
+        }
+
+        qemu_spin_lock(&sd->lock);
+        if (full || sd->nr_pages == TLB_SHOOTDOWN_PAGES) {
+            sd->full |= idxmap;
+        } else {
+            sd->page[sd->nr_pages].addr = addr;
+            sd->page[sd->nr_pages].idxmap = idxmap;
+            sd->nr_pages++;
+        }
+        ssd->tickets[cpu->cpu_index] = sd->requested + 1;
+        qatomic_set(&sd->requested, sd->requested + 1);
+        qemu_spin_unlock(&sd->lock);
+    }
+
+    /*
+     * Write requested before reading running, which the other CPU sets
+     * before reading requested, see cpu_exec_start().
+     */
+    smp_mb();
+
+    CPU_FOREACH(cpu) {
+        if (cpu != src && qatomic_read(&cpu->running)) {
+            /* Make it return from the generated code. */
+            qatomic_store_release(&cpu->neg.icount_decr.u16.high, -1);
+        }
+    }
+
+    if (full) {
+        tlb_flush_by_mmuidx_work(src, idxmap, true);
+    } else {
+        tlb_flush_page_by_mmuidx_async_0(src, addr, idxmap);
+    }
+
+    if (!tlb_shootdown_wait(src)) {
+        /*
+         * Some CPU is busy with something else, or its thread is not
+         * running. Let the thread sleep instead: this will stop all CPUs
+         * before the next instruction of this one.
+         */
+        async_safe_run_on_cpu(src, tlb_shootdown_nop, RUN_ON_CPU_NULL);
+    }
+    return true;
+}
+
 void tlb_flush_by_mmuidx_all_cpus_synced(CPUState *src_cpu, MMUIdxMap idxmap)
 {
     const run_on_cpu_func fn = tlb_flush_by_mmuidx_async_work;
 
     tlb_debug("mmu_idx: 0x%"PRIx16"\n", idxmap);
+
+    if (tlb_shootdown(src_cpu, true, 0, idxmap)) {
+        return;
+    }
 
     flush_all_helper(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
     async_safe_run_on_cpu(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
@@ -653,6 +833,10 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
 
     /* This should already be page aligned */
     addr &= TARGET_PAGE_MASK;
+
+    if (tlb_shootdown(src_cpu, false, addr, idxmap)) {
+        return;
+    }
 
     /*
      * Allocate memory to hold addr+idxmap only when needed.
