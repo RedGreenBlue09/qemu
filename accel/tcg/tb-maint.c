@@ -892,28 +892,6 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
     qemu_spin_unlock(&dest->jmp_lock);
 }
 
-static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
-{
-    CPUState *cpu;
-
-    if (tb_cflags(tb) & CF_PCREL) {
-        /* A TB may be at any virtual address */
-        CPU_FOREACH(cpu) {
-            tcg_flush_jmp_cache(cpu);
-        }
-    } else {
-        uint32_t h = tb_jmp_cache_hash_func(tb->pc);
-
-        CPU_FOREACH(cpu) {
-            CPUJumpCache *jc = cpu->tb_jmp_cache;
-
-            if (qatomic_read(&jc->array[h].tb) == tb) {
-                qatomic_set(&jc->array[h].tb, NULL);
-            }
-        }
-    }
-}
-
 /*
  * In user-mode, call with mmap_lock held.
  * In !user-mode, if @rm_from_page_list is set, call with the TB's pages'
@@ -944,8 +922,11 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
             tb_remove(tb);
         }
 
-        /* remove the TB from the hash list */
-        tb_jmp_cache_inval_tb(tb);
+        /*
+         * The TB can remain in the jump caches of the CPUs: a lookup there
+         * compares the cflags, which don't match with CF_INVALID set, and
+         * TBs are only freed by tb_flush, which clears the jump caches.
+         */
 
         /* suppress this TB from the two jump lists */
         tb_remove_from_jmp_list(tb, 0);
