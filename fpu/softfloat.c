@@ -123,6 +123,10 @@ this code that are retained.
  * detection might get hairy. Two examples: (1) when at least one operand is
  * denormal/inf/NaN; (2) when operands are not guaranteed to lead to a 0 result
  * and the result is < the minimum normal.
+ *
+ * While the inexact flag is clear, we still use the host FPU, but then have to
+ * check whether the result is exact. This is worth it because code which works
+ * with small integers may never raise the flag.
  */
 #define GEN_INPUT_FLUSH__NOCHECK(name, soft_t)                          \
     static inline void name(soft_t *a, float_status *s)                 \
@@ -238,6 +242,17 @@ static inline bool can_use_fpu(const float_status *s)
 }
 
 /*
+ * As can_use_fpu(), but if this sets *check, the caller must raise the inexact
+ * flag if the result is not exact.
+ */
+static inline bool can_use_fpu_check(const float_status *s, bool *check)
+{
+    *check = !(s->float_exception_flags & float_flag_inexact);
+    return !QEMU_NO_HARDFLOAT &&
+           likely(get_float_rounding_mode(s) == float_round_nearest_even);
+}
+
+/*
  * Hardfloat generation functions. Each operation can have two flavors:
  * either using softfloat primitives (e.g. float32_is_zero_or_normal) for
  * most condition checks, or native ones (e.g. fpclassify).
@@ -266,6 +281,9 @@ typedef float32 (*soft_f32_op2_fn)(float32 a, float32 b, float_status *s);
 typedef float64 (*soft_f64_op2_fn)(float64 a, float64 b, float_status *s);
 typedef float   (*hard_f32_op2_fn)(float a, float b);
 typedef double  (*hard_f64_op2_fn)(double a, double b);
+/* Whether r is the exact result, given that it's finite and not tiny */
+typedef bool (*f32_exact_fn)(float a, float b, float r);
+typedef bool (*f64_exact_fn)(double a, double b, double r);
 
 /* 2-input is-zero-or-normal */
 static inline bool f32_is_zon2(union_float32 a, union_float32 b)
@@ -338,14 +356,15 @@ static inline bool f64_is_inf(union_float64 a)
 static inline float32
 float32_gen2(float32 xa, float32 xb, float_status *s,
              hard_f32_op2_fn hard, soft_f32_op2_fn soft,
-             f32_check_fn pre, f32_check_fn post)
+             f32_check_fn pre, f32_check_fn post, f32_exact_fn exact)
 {
     union_float32 ua, ub, ur;
+    bool check;
 
     ua.s = xa;
     ub.s = xb;
 
-    if (unlikely(!can_use_fpu(s))) {
+    if (!can_use_fpu_check(s, &check)) {
         goto soft;
     }
 
@@ -356,9 +375,11 @@ float32_gen2(float32 xa, float32 xb, float_status *s,
 
     ur.h = hard(ua.h, ub.h);
     if (unlikely(f32_is_inf(ur))) {
-        float_raise(float_flag_overflow, s);
+        float_raise(float_flag_overflow | float_flag_inexact, s);
     } else if (unlikely(fabsf(ur.h) <= FLT_MIN) && post(ua, ub)) {
         goto soft;
+    } else if (unlikely(check) && !exact(ua.h, ub.h, ur.h)) {
+        float_raise(float_flag_inexact, s);
     }
     return ur.s;
 
@@ -369,14 +390,15 @@ float32_gen2(float32 xa, float32 xb, float_status *s,
 static inline float64
 float64_gen2(float64 xa, float64 xb, float_status *s,
              hard_f64_op2_fn hard, soft_f64_op2_fn soft,
-             f64_check_fn pre, f64_check_fn post)
+             f64_check_fn pre, f64_check_fn post, f64_exact_fn exact)
 {
     union_float64 ua, ub, ur;
+    bool check;
 
     ua.s = xa;
     ub.s = xb;
 
-    if (unlikely(!can_use_fpu(s))) {
+    if (!can_use_fpu_check(s, &check)) {
         goto soft;
     }
 
@@ -387,9 +409,11 @@ float64_gen2(float64 xa, float64 xb, float_status *s,
 
     ur.h = hard(ua.h, ub.h);
     if (unlikely(f64_is_inf(ur))) {
-        float_raise(float_flag_overflow, s);
+        float_raise(float_flag_overflow | float_flag_inexact, s);
     } else if (unlikely(fabs(ur.h) <= DBL_MIN) && post(ua, ub)) {
         goto soft;
+    } else if (unlikely(check) && !exact(ua.h, ub.h, ur.h)) {
+        float_raise(float_flag_inexact, s);
     }
     return ur.s;
 
@@ -1673,59 +1697,97 @@ static double hard_f64_sub(double a, double b)
     return a - b;
 }
 
-static bool f32_addsubmul_post(union_float32 a, union_float32 b)
+/*
+ * The error of a rounded sum is representable, and this computes it (TwoSum).
+ * If an intermediate result overflows, the sum isn't exact either.
+ */
+static bool f32_add_exact(float a, float b, float r)
 {
-    if (QEMU_HARDFLOAT_2F32_USE_FP) {
-        return !(fpclassify(a.h) == FP_ZERO && fpclassify(b.h) == FP_ZERO);
-    }
-    return !(float32_is_zero(a.s) && float32_is_zero(b.s));
+    float bb = r - a;
+
+    return (a - (r - bb)) + (b - bb) == 0;
 }
 
-static bool f64_addsubmul_post(union_float64 a, union_float64 b)
+static bool f32_sub_exact(float a, float b, float r)
 {
-    if (QEMU_HARDFLOAT_2F64_USE_FP) {
-        return !(fpclassify(a.h) == FP_ZERO && fpclassify(b.h) == FP_ZERO);
-    } else {
-        return !(float64_is_zero(a.s) && float64_is_zero(b.s));
-    }
+    return f32_add_exact(a, -b, r);
+}
+
+static bool f64_add_exact(double a, double b, double r)
+{
+    double bb = r - a;
+
+    return (a - (r - bb)) + (b - bb) == 0;
+}
+
+static bool f64_sub_exact(double a, double b, double r)
+{
+    return f64_add_exact(a, -b, r);
+}
+
+/* If the result is zero, it's exact. */
+static bool f32_add_post(union_float32 a, union_float32 b)
+{
+    return a.h != -b.h;
+}
+
+static bool f32_sub_post(union_float32 a, union_float32 b)
+{
+    return a.h != b.h;
+}
+
+static bool f64_add_post(union_float64 a, union_float64 b)
+{
+    return a.h != -b.h;
+}
+
+static bool f64_sub_post(union_float64 a, union_float64 b)
+{
+    return a.h != b.h;
 }
 
 static float32 float32_addsub(float32 a, float32 b, float_status *s,
-                              hard_f32_op2_fn hard, soft_f32_op2_fn soft)
+                              hard_f32_op2_fn hard, soft_f32_op2_fn soft,
+                              f32_check_fn post, f32_exact_fn exact)
 {
     return float32_gen2(a, b, s, hard, soft,
-                        f32_is_zon2, f32_addsubmul_post);
+                        f32_is_zon2, post, exact);
 }
 
 static float64 float64_addsub(float64 a, float64 b, float_status *s,
-                              hard_f64_op2_fn hard, soft_f64_op2_fn soft)
+                              hard_f64_op2_fn hard, soft_f64_op2_fn soft,
+                              f64_check_fn post, f64_exact_fn exact)
 {
     return float64_gen2(a, b, s, hard, soft,
-                        f64_is_zon2, f64_addsubmul_post);
+                        f64_is_zon2, post, exact);
 }
 
 float32 QEMU_FLATTEN
 float32_add(float32 a, float32 b, float_status *s)
 {
-    return float32_addsub(a, b, s, hard_f32_add, soft_f32_add);
+    return float32_addsub(a, b, s, hard_f32_add, soft_f32_add,
+                          f32_add_post, f32_add_exact);
 }
 
 float32 QEMU_FLATTEN
 float32_sub(float32 a, float32 b, float_status *s)
 {
-    return float32_addsub(a, b, s, hard_f32_sub, soft_f32_sub);
+    return float32_addsub(a, b, s, hard_f32_sub, soft_f32_sub,
+                          f32_sub_post, f32_sub_exact);
 }
 
 float64 QEMU_FLATTEN
 float64_add(float64 a, float64 b, float_status *s)
 {
-    return float64_addsub(a, b, s, hard_f64_add, soft_f64_add);
+    return float64_addsub(a, b, s, hard_f64_add, soft_f64_add,
+                          f64_add_post, f64_add_exact);
 }
 
 float64 QEMU_FLATTEN
 float64_sub(float64 a, float64 b, float_status *s)
 {
-    return float64_addsub(a, b, s, hard_f64_sub, soft_f64_sub);
+    return float64_addsub(a, b, s, hard_f64_sub, soft_f64_sub,
+                          f64_sub_post, f64_sub_exact);
 }
 
 static float64 float64r32_addsub(float64 a, float64 b, float_status *status,
@@ -1855,18 +1917,58 @@ static double hard_f64_mul(double a, double b)
     return a * b;
 }
 
+/* The product of two floats is always exact in double. */
+static bool f32_mul_exact(float a, float b, float r)
+{
+    return (double)a * b == r;
+}
+
+/* Inputs must be zero or normal. */
+static bool f64_mul_exact(double a, double b, double r)
+{
+    union_float64 ua = { .h = a }, ub = { .h = b };
+    uint64_t lo, hi;
+
+    if (a == 0 || b == 0) {
+        return true;
+    }
+
+    /*
+     * The product of the significands has 105 or 106 bits, of which only the
+     * upper 53 bits fit into the result.
+     */
+    mulu64(&lo, &hi,
+           extract64(float64_val(ua.s), 0, 52) | (1ull << 52),
+           extract64(float64_val(ub.s), 0, 52) | (1ull << 52));
+    return !(lo & MAKE_64BIT_MASK(0, 52 + extract64(hi, 41, 1)));
+}
+
+/* A tiny product is exact only if one of the operands is zero. */
+static bool f32_mul_post(union_float32 a, union_float32 b)
+{
+    return a.h != 0 && b.h != 0;
+}
+
 float32 QEMU_FLATTEN
 float32_mul(float32 a, float32 b, float_status *s)
 {
     return float32_gen2(a, b, s, hard_f32_mul, soft_f32_mul,
-                        f32_is_zon2, f32_addsubmul_post);
+                        f32_is_zon2, f32_mul_post,
+                        f32_mul_exact);
+}
+
+/* A tiny product is exact only if one of the operands is zero. */
+static bool f64_mul_post(union_float64 a, union_float64 b)
+{
+    return a.h != 0 && b.h != 0;
 }
 
 float64 QEMU_FLATTEN
 float64_mul(float64 a, float64 b, float_status *s)
 {
     return float64_gen2(a, b, s, hard_f64_mul, soft_f64_mul,
-                        f64_is_zon2, f64_addsubmul_post);
+                        f64_is_zon2, f64_mul_post,
+                        f64_mul_exact);
 }
 
 float64 float64r32_mul(float64 a, float64 b, float_status *status)
@@ -2216,6 +2318,16 @@ static double hard_f64_div(double a, double b)
     return a / b;
 }
 
+static bool f32_div_exact(float a, float b, float r)
+{
+    return (double)r * b == a;
+}
+
+static bool f64_div_exact(double a, double b, double r)
+{
+    return r * b == a && f64_mul_exact(r, b, a);
+}
+
 static bool f32_div_pre(union_float32 a, union_float32 b)
 {
     if (QEMU_HARDFLOAT_2F32_USE_FP) {
@@ -2254,14 +2366,16 @@ float32 QEMU_FLATTEN
 float32_div(float32 a, float32 b, float_status *s)
 {
     return float32_gen2(a, b, s, hard_f32_div, soft_f32_div,
-                        f32_div_pre, f32_div_post);
+                        f32_div_pre, f32_div_post,
+                        f32_div_exact);
 }
 
 float64 QEMU_FLATTEN
 float64_div(float64 a, float64 b, float_status *s)
 {
     return float64_gen2(a, b, s, hard_f64_div, soft_f64_div,
-                        f64_div_pre, f64_div_post);
+                        f64_div_pre, f64_div_post,
+                        f64_div_exact);
 }
 
 float64 float64r32_div(float64 a, float64 b, float_status *status)
@@ -2632,12 +2746,39 @@ float16 float64_to_float16(float64 a, bool ieee, float_status *s)
     return float16a_round_pack_canonical(&p, s, fmt);
 }
 
-float32 float64_to_float32(float64 a, float_status *s)
+static float32 QEMU_SOFTFLOAT_ATTR
+soft_float64_to_float32(float64 a, float_status *s)
 {
     FloatParts64 p = float64_unpack_canonical(a, s);
 
     parts64_float_to_float(&p, s);
     return float32_round_pack_canonical(&p, s);
+}
+
+float32 float64_to_float32(float64 a, float_status *s)
+{
+    union_float64 ua = { .s = a };
+    bool check;
+
+    if (can_use_fpu_check(s, &check)) {
+        union_float32 ur;
+
+        /*
+         * A range check also excludes NaN, infinity and results which may be
+         * tiny or overflow; those are left to softfloat.
+         */
+        if (likely(fabs(ua.h) > FLT_MIN && fabs(ua.h) <= FLT_MAX)) {
+            ur.h = ua.h;
+            if (unlikely(check) && ur.h != ua.h) {
+                float_raise(float_flag_inexact, s);
+            }
+            return ur.s;
+        }
+        if (float64_is_zero(a)) {
+            return float32_set_sign(float32_zero, float64_is_neg(a));
+        }
+    }
+    return soft_float64_to_float32(a, s);
 }
 
 float8_e4m3 bfloat16_to_float8_e4m3(bfloat16 a, bool saturate, float_status *s)
@@ -3132,6 +3273,18 @@ int16_t float32_to_int16_round_to_zero(float32 a, float_status *s)
 
 int32_t float32_to_int32_round_to_zero(float32 a, float_status *s)
 {
+    union_float32 ua = { .s = a };
+
+    /* The host truncates; NaN fails the comparisons. */
+    if (!QEMU_NO_HARDFLOAT && !float32_is_denormal(a) &&
+        likely(ua.h >= -0x1p31f && ua.h < 0x1p31f)) {
+        int32_t r = (int32_t)ua.h;
+
+        if (r != ua.h) {
+            float_raise(float_flag_inexact, s);
+        }
+        return r;
+    }
     return float32_to_int32_scalbn(a, float_round_to_zero, 0, s);
 }
 
@@ -3147,6 +3300,18 @@ int16_t float64_to_int16_round_to_zero(float64 a, float_status *s)
 
 int32_t float64_to_int32_round_to_zero(float64 a, float_status *s)
 {
+    union_float64 ua = { .s = a };
+
+    /* The host truncates; NaN fails the comparisons. */
+    if (!QEMU_NO_HARDFLOAT && !float64_is_denormal(a) &&
+        likely(ua.h > -0x1p31 - 1 && ua.h < 0x1p31)) {
+        int32_t r = (int32_t)ua.h;
+
+        if (r != ua.h) {
+            float_raise(float_flag_inexact, s);
+        }
+        return r;
+    }
     return float64_to_int32_scalbn(a, float_round_to_zero, 0, s);
 }
 
@@ -3561,6 +3726,18 @@ uint16_t float32_to_uint16_round_to_zero(float32 a, float_status *s)
 
 uint32_t float32_to_uint32_round_to_zero(float32 a, float_status *s)
 {
+    union_float32 ua = { .s = a };
+
+    /* The host truncates; NaN fails the comparisons. */
+    if (!QEMU_NO_HARDFLOAT && !float32_is_denormal(a) &&
+        likely(ua.h >= 0 && ua.h < 0x1p32f)) {
+        uint32_t r = (int64_t)ua.h;
+
+        if (r != ua.h) {
+            float_raise(float_flag_inexact, s);
+        }
+        return r;
+    }
     return float32_to_uint32_scalbn(a, float_round_to_zero, 0, s);
 }
 
@@ -3576,6 +3753,18 @@ uint16_t float64_to_uint16_round_to_zero(float64 a, float_status *s)
 
 uint32_t float64_to_uint32_round_to_zero(float64 a, float_status *s)
 {
+    union_float64 ua = { .s = a };
+
+    /* The host truncates; NaN fails the comparisons. */
+    if (!QEMU_NO_HARDFLOAT && !float64_is_denormal(a) &&
+        likely(ua.h >= 0 && ua.h < 0x1p32)) {
+        uint32_t r = (int64_t)ua.h;
+
+        if (r != ua.h) {
+            float_raise(float_flag_inexact, s);
+        }
+        return r;
+    }
     return float64_to_uint32_scalbn(a, float_round_to_zero, 0, s);
 }
 
@@ -3686,7 +3875,10 @@ float32 int64_to_float32_scalbn(int64_t a, int scale, float_status *status)
     FloatParts64 p;
 
     /* Without scaling, there are no overflow concerns. */
-    if (likely(scale == 0) && can_use_fpu(status)) {
+    if (likely(scale == 0) &&
+        (can_use_fpu(status) ||
+         /* Always exact */
+         uabs64(a) <= (1ull << 24))) {
         union_float32 ur;
         ur.h = a;
         return ur.s;
@@ -3726,7 +3918,10 @@ float64 int64_to_float64_scalbn(int64_t a, int scale, float_status *status)
     FloatParts64 p;
 
     /* Without scaling, there are no overflow concerns. */
-    if (likely(scale == 0) && can_use_fpu(status)) {
+    if (likely(scale == 0) &&
+        (can_use_fpu(status) ||
+         /* Always exact */
+         uabs64(a) <= (1ull << 53))) {
         union_float64 ur;
         ur.h = a;
         return ur.s;
@@ -3906,7 +4101,10 @@ float32 uint64_to_float32_scalbn(uint64_t a, int scale, float_status *status)
     FloatParts64 p;
 
     /* Without scaling, there are no overflow concerns. */
-    if (likely(scale == 0) && can_use_fpu(status)) {
+    if (likely(scale == 0) &&
+        (can_use_fpu(status) ||
+         /* Always exact */
+         a <= (1ull << 24))) {
         union_float32 ur;
         ur.h = a;
         return ur.s;
@@ -3946,7 +4144,10 @@ float64 uint64_to_float64_scalbn(uint64_t a, int scale, float_status *status)
     FloatParts64 p;
 
     /* Without scaling, there are no overflow concerns. */
-    if (likely(scale == 0) && can_use_fpu(status)) {
+    if (likely(scale == 0) &&
+        (can_use_fpu(status) ||
+         /* Always exact */
+         a <= (1ull << 53))) {
         union_float64 ur;
         ur.h = a;
         return ur.s;
@@ -4383,9 +4584,10 @@ soft_f64_sqrt(float64 a, float_status *status)
 float32 QEMU_FLATTEN float32_sqrt(float32 xa, float_status *s)
 {
     union_float32 ua, ur;
+    bool check;
 
     ua.s = xa;
-    if (unlikely(!can_use_fpu(s))) {
+    if (!can_use_fpu_check(s, &check)) {
         goto soft;
     }
 
@@ -4401,6 +4603,9 @@ float32 QEMU_FLATTEN float32_sqrt(float32 xa, float_status *s)
         goto soft;
     }
     ur.h = sqrtf(ua.h);
+    if (unlikely(check) && !((double)ur.h * ur.h == ua.h)) {
+        float_raise(float_flag_inexact, s);
+    }
     return ur.s;
 
  soft:
@@ -4410,9 +4615,10 @@ float32 QEMU_FLATTEN float32_sqrt(float32 xa, float_status *s)
 float64 QEMU_FLATTEN float64_sqrt(float64 xa, float_status *s)
 {
     union_float64 ua, ur;
+    bool check;
 
     ua.s = xa;
-    if (unlikely(!can_use_fpu(s))) {
+    if (!can_use_fpu_check(s, &check)) {
         goto soft;
     }
 
@@ -4428,6 +4634,9 @@ float64 QEMU_FLATTEN float64_sqrt(float64 xa, float_status *s)
         goto soft;
     }
     ur.h = sqrt(ua.h);
+    if (unlikely(check) && !(f64_div_exact(ua.h, ur.h, ur.h))) {
+        float_raise(float_flag_inexact, s);
+    }
     return ur.s;
 
  soft:
