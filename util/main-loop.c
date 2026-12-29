@@ -472,6 +472,8 @@ static int os_host_main_loop_wait(int64_t timeout)
     gint poll_timeout;
     int64_t poll_timeout_ns;
     static struct timeval tv0;
+    static HANDLE timer;
+    int n_timer = 0;
     fd_set rfds, wfds, xfds;
     int nfds;
 
@@ -519,11 +521,40 @@ static int os_host_main_loop_wait(int64_t timeout)
 
     poll_timeout_ns = qemu_soonest_timeout(poll_timeout_ns, timeout);
 
+    /*
+     * The timeout of g_poll() is in milliseconds, and expires with the clock
+     * tick. Use a timer for more precision; if it can't be created or set,
+     * the timeout still works.
+     */
+    if (!timer) {
+        timer = CreateWaitableTimerExW(NULL, NULL,
+                                       CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                       TIMER_ALL_ACCESS);
+        if (!timer) {
+            timer = INVALID_HANDLE_VALUE;
+        }
+    }
+    if (timer != INVALID_HANDLE_VALUE && poll_timeout_ns > 0 &&
+        poll_timeout_ns < NANOSECONDS_PER_SECOND &&
+        n_poll_fds + w->num < MAXIMUM_WAIT_OBJECTS - 1) {
+        /* Negative values are relative, in units of 100 ns. */
+        LARGE_INTEGER due = {
+            .QuadPart = -(int64_t)DIV_ROUND_UP(poll_timeout_ns, 100)
+        };
+
+        if (SetWaitableTimerEx(timer, &due, 0, NULL, NULL, NULL, 0)) {
+            poll_fds[n_poll_fds + w->num].fd = (DWORD_PTR)timer;
+            poll_fds[n_poll_fds + w->num].events = G_IO_IN;
+            n_timer = 1;
+        }
+    }
+
     bql_unlock();
 
     replay_mutex_unlock();
 
-    g_poll_ret = qemu_poll_ns(poll_fds, n_poll_fds + w->num, poll_timeout_ns);
+    g_poll_ret = qemu_poll_ns(poll_fds, n_poll_fds + w->num + n_timer,
+                              poll_timeout_ns);
 
     replay_mutex_lock();
 
