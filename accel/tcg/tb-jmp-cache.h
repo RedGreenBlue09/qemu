@@ -12,6 +12,7 @@
 #include "qemu/rcu.h"
 #include "exec/cpu-common.h"
 #include "exec/translation-block.h"
+#include "tcg/tcg.h"
 
 #ifdef CONFIG_USER_ONLY
 
@@ -114,6 +115,12 @@ static inline vaddr tb_jmp_cache_tag(const CPUJumpCache *jc, vaddr pc,
                                      unsigned mmu_idx)
 {
     return (pc & jc->tag_mask) | (mmu_idx << TB_JMP_CACHE_MAX_ALIGN_BITS);
+}
+
+/* What slots are relative to. This is before all TBs, so they are never 0. */
+static inline uintptr_t tb_jmp_cache_base(void)
+{
+    return (uintptr_t)tcg_splitwx_to_rw(tcg_code_gen_epilogue);
 }
 
 /*

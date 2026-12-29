@@ -1353,8 +1353,18 @@ static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
         }
         tcg_gen_exit_tb(s->base.tb, tb_slot_idx);
     } else {
+        CPUARMTBFlags tb_flags = arm_tbflags_from_tb(s->base.tb);
+
         gen_update_pc(s, diff);
-        gen_goto_ptr();
+        /* For M-profile, more flags can change within a TB. */
+        if (!dest_spans && !arm_dc_feature(s, ARM_FEATURE_M) &&
+            !s->ss_active && !s->condexec_mask &&
+            EX_TBFLAG_AM32(tb_flags, CONDEXEC) == 0 &&
+            EX_TBFLAG_AM32(tb_flags, THUMB) == s->thumb) {
+            translator_goto_other_page(&s->base, cpu_R[15], dest);
+        } else {
+            gen_goto_ptr();
+        }
     }
     s->base.is_jmp = DISAS_NORETURN;
 }

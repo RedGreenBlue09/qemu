@@ -20,6 +20,7 @@
 #include "internal-common.h"
 #include "disas/disas.h"
 #include "tb-internal.h"
+#include "tb-jmp-cache.h"
 
 static void set_can_do_io(DisasContextBase *db, bool val)
 {
@@ -117,6 +118,87 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
 
     /* Check for the dest on the same page as the start of the TB.  */
     return translator_is_same_page(db, dest);
+}
+
+void translator_goto_other_page(DisasContextBase *db, TCGv_i32 pc, vaddr dest)
+{
+#ifndef CONFIG_USER_ONLY
+    const TranslationBlock *tb = db->tb;
+    const uint32_t normal_cflags = CF_PCREL | CF_PARALLEL | CF_USE_ICOUNT |
+                                   CF_CLUSTER_MASK;
+    const TCGCPUOps *ops = current_cpu->cc->tcg_ops;
+
+    /* With other cflags, those of the next TB can be different. */
+    if (!(tb_cflags(tb) & ~normal_cflags) && !db->plugin_enabled) {
+        const intptr_t cpu_ofs = -(intptr_t)sizeof(CPUState);
+        const vaddr offset = dest & ~TARGET_PAGE_MASK;
+        const struct {
+            uint32_t flags, cflags;
+        } want = { tb->flags, tb_cflags(tb) };
+        uint64_t want_flags;
+        TCGLabel *slow = gen_new_label();
+        TCGv_i64 vpc = tcg_temp_new_i64();
+        TCGv_i64 t0 = tcg_temp_new_i64();
+        TCGv_i64 t1 = tcg_temp_new_i64();
+        TCGv_i64 bad = tcg_temp_new_i64();
+        TCGv_ptr entry = tcg_temp_new_ptr();
+        TCGv_ptr ptr = tcg_temp_new_ptr();
+
+        QEMU_BUILD_BUG_ON(sizeof(CPUJumpCacheEntry) != 16);
+        QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, cflags) !=
+                          offsetof(TranslationBlock, flags) + 4);
+        QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, flags) % 8);
+        memcpy(&want_flags, &want, sizeof(want_flags));
+
+        /* See tb_jmp_cache_hash_page() and tb_jmp_cache_find(). */
+        tcg_gen_extu_i32_i64(vpc, pc);
+        tcg_gen_shri_i64(t0, vpc, TARGET_PAGE_BITS);
+        tcg_gen_shri_i64(t1, vpc, TARGET_PAGE_BITS + TB_JMP_CACHE_BITS);
+        tcg_gen_xor_i64(t0, t0, t1);
+        tcg_gen_andi_i64(t0, t0, TB_JMP_CACHE_SIZE - 1);
+        tcg_gen_shli_i64(t0, t0, 4);
+        tcg_gen_trunc_i64_ptr(entry, t0);
+        tcg_gen_ld_ptr(ptr, tcg_env,
+                       cpu_ofs + offsetof(CPUState, tb_jmp_cache));
+        tcg_gen_ld_ptr(ptr, ptr, offsetof(CPUJumpCache, array));
+        tcg_gen_add_ptr(entry, entry, ptr);
+
+        /* The tag; dest is aligned, or it has no slot. */
+        tcg_gen_ld_i64(bad, entry, offsetof(CPUJumpCacheEntry, tag));
+        tcg_gen_andi_i64(t0, vpc, TARGET_PAGE_MASK);
+        tcg_gen_ori_i64(t0, t0, tb->mmu_idx << TB_JMP_CACHE_MAX_ALIGN_BITS);
+        tcg_gen_xor_i64(bad, bad, t0);
+
+        tcg_gen_ld_ptr(ptr, entry, offsetof(CPUJumpCacheEntry, table));
+        tcg_gen_ld32u_i64(t0, ptr, (offset >> ops->code_align_bits) *
+                                   sizeof(uint32_t));
+        tcg_gen_brcondi_i64(TCG_COND_EQ, t0, 0, slow);
+        tcg_gen_addi_i64(t0, t0, tb_jmp_cache_base());
+        tcg_gen_trunc_i64_ptr(ptr, t0);
+
+        tcg_gen_ld_i64(t0, ptr, offsetof(TranslationBlock, flags));
+        tcg_gen_xori_i64(t0, t0, want_flags);
+        tcg_gen_or_i64(bad, bad, t0);
+        tcg_gen_ld_i64(t0, ptr, offsetof(TranslationBlock, cs_base));
+        tcg_gen_xori_i64(t0, t0, tb->cs_base);
+        tcg_gen_or_i64(bad, bad, t0);
+        if (!(tb_cflags(tb) & CF_PCREL)) {
+            tcg_gen_ld_i64(t0, ptr, offsetof(TranslationBlock, pc));
+            tcg_gen_xor_i64(t0, t0, vpc);
+            tcg_gen_or_i64(bad, bad, t0);
+        }
+        /* check_for_breakpoints() */
+        tcg_gen_ld_i64(t0, tcg_env,
+                       cpu_ofs + offsetof(CPUState, breakpoints.tqh_first));
+        tcg_gen_or_i64(bad, bad, t0);
+        tcg_gen_brcondi_i64(TCG_COND_NE, bad, 0, slow);
+
+        tcg_gen_ld_ptr(ptr, ptr, offsetof(TranslationBlock, tc.ptr));
+        tcg_gen_goto_ptr(ptr);
+        gen_set_label(slow);
+    }
+#endif
+    tcg_gen_lookup_and_goto_ptr();
 }
 
 void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,

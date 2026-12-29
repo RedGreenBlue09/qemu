@@ -691,8 +691,7 @@ CPUJumpCache *tb_jmp_cache_new(CPUState *cpu)
     assert(jc->code_align_bits <= TB_JMP_CACHE_MAX_ALIGN_BITS);
     assert(NB_MMU_MODES << TB_JMP_CACHE_MAX_ALIGN_BITS <= TARGET_PAGE_SIZE);
     jc->tag_mask = TARGET_PAGE_MASK | ((1 << jc->code_align_bits) - 1);
-    /* The epilogue comes before all TBs, thus no TB has offset 0. */
-    jc->tb_base = (uintptr_t)tcg_splitwx_to_rw(tcg_code_gen_epilogue);
+    jc->tb_base = tb_jmp_cache_base();
 
     jc->array = jc->spaces[0];
     jc->space[0].valid = true;

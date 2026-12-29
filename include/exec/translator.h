@@ -162,6 +162,22 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 bool translator_use_goto_tb(DisasContextBase *db, vaddr dest);
 
 /**
+ * translator_goto_other_page
+ * @db: Disassembly context
+ * @pc: the destination, with which the CPU state has been updated
+ * @dest: the same as known at translation time; for CF_PCREL, only the offset
+ *        in the page is used
+ *
+ * Go to a TB for which translator_use_goto_tb() returned false. This is as
+ * tcg_gen_lookup_and_goto_ptr(), but does the lookup inline if possible.
+ *
+ * As with goto_tb, the TB flags for @pc must not depend on anything which is
+ * unknown at translation time. In addition, they must equal those of the
+ * current TB.
+ */
+void translator_goto_other_page(DisasContextBase *db, TCGv_i32 pc, vaddr dest);
+
+/**
  * translator_io_start
  * @db: Disassembly context
  *
