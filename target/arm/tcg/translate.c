@@ -356,6 +356,15 @@ void gen_set_cpsr(TCGv_i32 var, uint32_t mask)
     gen_helper_cpsr_write(tcg_env, var, tcg_constant_i32(mask));
 }
 
+void gen_set_nzcv(TCGv_i32 var)
+{
+    /* As cpsr_write(); this can't affect hflags. */
+    tcg_gen_andc_i32(cpu_ZF, tcg_constant_i32(CPSR_Z), var);
+    tcg_gen_extract_i32(cpu_CF, var, 29, 1);
+    tcg_gen_shli_i32(cpu_VF, var, 3);
+    tcg_gen_mov_i32(cpu_NF, var);
+}
+
 static void gen_rebuild_hflags(DisasContext *s, bool new_el)
 {
     bool m_profile = arm_dc_feature(s, ARM_FEATURE_M);
