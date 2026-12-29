@@ -146,12 +146,17 @@ void vfp_clear_float_status_exc_flags(CPUARMState *env)
      * Clear out all the exception-flag information in the float_status
      * values. The caller should have arranged for env->vfp.fpsr to
      * be the architecturally up-to-date exception flag information first.
+     *
+     * If that has the inexact flag, keep it set where most operations are
+     * done: it can't be seen there, and allows using the host FPU.
      */
-    set_float_exception_flags(0, &env->vfp.fp_status[FPST_A32]);
-    set_float_exception_flags(0, &env->vfp.fp_status[FPST_A64]);
+    int flags = env->vfp.fpsr & FPSR_IXC ? float_flag_inexact : 0;
+
+    set_float_exception_flags(flags, &env->vfp.fp_status[FPST_A32]);
+    set_float_exception_flags(flags, &env->vfp.fp_status[FPST_A64]);
+    set_float_exception_flags(flags, &env->vfp.fp_status[FPST_STD]);
     set_float_exception_flags(0, &env->vfp.fp_status[FPST_A32_F16]);
     set_float_exception_flags(0, &env->vfp.fp_status[FPST_A64_F16]);
-    set_float_exception_flags(0, &env->vfp.fp_status[FPST_STD]);
     set_float_exception_flags(0, &env->vfp.fp_status[FPST_STD_F16]);
     set_float_exception_flags(0, &env->vfp.fp_status[FPST_AH]);
     set_float_exception_flags(0, &env->vfp.fp_status[FPST_AH_F16]);
