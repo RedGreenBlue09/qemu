@@ -656,6 +656,7 @@ static void tb_jmp_cache_clear_space(CPUJumpCache *jc, unsigned space)
     for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
         jc->spaces[space][i].table = empty_code_table;
     }
+    memset(jc->spans[space], 0, sizeof(jc->spans[space]));
 }
 
 /*

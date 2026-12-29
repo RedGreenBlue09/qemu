@@ -151,7 +151,7 @@ static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
 static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
 {
     CPUJumpCache *jc = cpu->tb_jmp_cache;
-    int i, i0;
+    int i, i0, s0, s1;
 
     if (unlikely(!jc)) {
         return;
@@ -164,10 +164,15 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
     }
 
     i0 = tb_jmp_cache_hash_page(page_addr);
+    /* TBs which span two pages can start in the previous page. */
+    s0 = tb_span_cache_hash_page(page_addr);
+    s1 = tb_span_cache_hash_page(page_addr - TARGET_PAGE_SIZE);
     for (i = 0; i < TB_JMP_CACHE_SPACES; i++) {
         if (jc->space[i].valid) {
             /* Not a valid tag: the bits above the MMU index are never set */
             jc->spaces[i][i0].tag = -1;
+            jc->spans[i][s0].tb = NULL;
+            jc->spans[i][s1].tb = NULL;
         }
     }
 }
@@ -756,7 +761,6 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
-    /* TBs which span two pages are never in the jump cache. */
     tb_jmp_cache_clear_page(cpu, addr);
 }
 
@@ -955,7 +959,6 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
         return;
     }
 
-    /* TBs which span two pages are never in the jump cache. */
     for (vaddr i = 0, n = d.len / TARGET_PAGE_SIZE; i < n; i++) {
         tb_jmp_cache_clear_page(cpu, d.addr);
         d.addr += TARGET_PAGE_SIZE;

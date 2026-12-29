@@ -38,6 +38,8 @@ typedef struct DisasDelayException {
 
 typedef struct DisasContext {
     DisasContextBase base;
+    /* The instruction at the end of the page extends to the next one. */
+    bool page_end_insn_spans;
     const ARMISARegisters *isar;
     DisasDelayException *delay_excp_list;
 

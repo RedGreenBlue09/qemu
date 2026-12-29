@@ -1327,7 +1327,15 @@ static void gen_goto_ptr(void)
  */
 static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
 {
-    if (translator_use_goto_tb(&s->base, s->pc_curr + diff)) {
+    vaddr dest = s->pc_curr + diff;
+    /*
+     * goto_tb is never linked to a TB which spans two pages, so the main loop
+     * would have to look it up each time.
+     */
+    bool dest_spans = s->page_end_insn_spans &&
+        dest - s->page_start == TARGET_PAGE_SIZE - 2;
+
+    if (!dest_spans && translator_use_goto_tb(&s->base, dest)) {
         /*
          * For pcrel, the pc must always be up-to-date on entry to
          * the linked TB, so that it can use simple additions for all
@@ -6484,6 +6492,18 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     if (!dc->thumb) {
         int bound = -(dc->base.pc_first | TARGET_PAGE_MASK) / 4;
         dc->base.max_insns = MIN(dc->base.max_insns, bound);
+    }
+
+    /*
+     * This is only for performance, so it doesn't matter that the TB isn't
+     * invalidated if this instruction changes.
+     */
+    dc->page_end_insn_spans = false;
+    if (dc->thumb && dc->base.host_addr[0]) {
+        vaddr pc = dc->page_start + TARGET_PAGE_SIZE - 2;
+        uint16_t insn = arm_lduw_code(env, &dc->base, pc, dc->sctlr_b);
+
+        dc->page_end_insn_spans = !thumb_insn_is_16bit(dc, pc, insn);
     }
 }
 

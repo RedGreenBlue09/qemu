@@ -36,6 +36,13 @@ static inline unsigned int tb_jmp_cache_hash_page(vaddr pc)
     return (page ^ (page >> TB_JMP_CACHE_BITS)) & (TB_JMP_CACHE_SIZE - 1);
 }
 
+static inline unsigned int tb_span_cache_hash_page(vaddr pc)
+{
+    vaddr page = pc >> TARGET_PAGE_BITS;
+
+    return (page ^ (page >> TB_SPAN_CACHE_BITS)) & (TB_SPAN_CACHE_SIZE - 1);
+}
+
 #else
 
 /* In user-mode we can get better hashing because we do not have a TLB */

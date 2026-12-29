@@ -59,6 +59,19 @@ typedef struct CPUJumpCacheEntry {
     vaddr tag;
 } CPUJumpCacheEntry;
 
+/*
+ * TBs which span two pages also depend on the mapping of the second one, so
+ * they can't be in the code tables. There is a small cache for them, which is
+ * indexed by the first page and only used if the code table has no match.
+ */
+#define TB_SPAN_CACHE_BITS 9
+#define TB_SPAN_CACHE_SIZE (1 << TB_SPAN_CACHE_BITS)
+
+typedef struct CPUSpanCacheEntry {
+    TranslationBlock *tb;
+    vaddr pc;
+} CPUSpanCacheEntry;
+
 typedef struct CPUJumpCache {
     struct rcu_head rcu;
     /* The entries for the current address space, in spaces[current] */
@@ -87,6 +100,7 @@ typedef struct CPUJumpCache {
     vaddr large_page_addr;
     vaddr large_page_mask;
     CPUJumpCacheEntry spaces[TB_JMP_CACHE_SPACES][TB_JMP_CACHE_SIZE];
+    CPUSpanCacheEntry spans[TB_JMP_CACHE_SPACES][TB_SPAN_CACHE_SIZE];
 } CPUJumpCache;
 
 /* The low bits of the pc in the tag, which are 0 unless it's misaligned */

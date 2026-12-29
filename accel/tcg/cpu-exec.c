@@ -290,19 +290,31 @@ static inline TranslationBlock *tb_jmp_cache_find(CPUState *cpu,
 static void tb_jmp_cache_add(CPUState *cpu, const TCGTBCPUState *s,
                              TranslationBlock *tb)
 {
-    const CPUJumpCache *jc = cpu->tb_jmp_cache;
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
     tb_page_addr_t phys_pc = tb_page_addr0(tb);
     uintptr_t offset = (uintptr_t)tb - jc->tb_base;
 
     /*
-     * Slots depend on the physical address of the first page only, so leave
-     * out TBs for which that isn't sufficient. Also leave out the ones for
-     * special purposes, to not replace those which are used normally.
+     * Leave out the TBs for special purposes, to not replace those which are
+     * used normally.
      */
-    if (phys_pc == -1 || tb_page_addr1(tb) != -1 ||
-        (s->pc & ((1 << jc->code_align_bits) - 1)) ||
+    if (phys_pc == -1 ||
         (tb_cflags(tb) & (CF_COUNT_MASK | CF_SINGLE_STEP | CF_NOIRQ |
                           CF_STEP_ATOMIC))) {
+        return;
+    }
+
+    /* Slots depend on the physical address of the first page only. */
+    if (tb_page_addr1(tb) != -1) {
+        CPUSpanCacheEntry *e =
+            &jc->spans[jc->current][tb_span_cache_hash_page(s->pc)];
+
+        e->tb = tb;
+        e->pc = s->pc;
+        return;
+    }
+
+    if (s->pc & ((1 << jc->code_align_bits) - 1)) {
         return;
     }
 
@@ -315,10 +327,21 @@ static void tb_jmp_cache_add(CPUState *cpu, const TCGTBCPUState *s,
 static TranslationBlock *tb_lookup_slow(CPUState *cpu, const TCGTBCPUState *s)
 {
     CPUJumpCache *jc = cpu->tb_jmp_cache;
-    tb_page_addr_t phys_pc = get_page_addr_code(cpu_env(cpu), s->pc);
+    const CPUSpanCacheEntry *span =
+        &jc->spans[jc->current][tb_span_cache_hash_page(s->pc)];
+    tb_page_addr_t phys_pc;
     CPUJumpCacheEntry *e;
     TranslationBlock *tb;
 
+    /*
+     * That the flags match implies that both pages may be executed, as this
+     * was checked when adding the TB and their mapping hasn't changed.
+     */
+    if (span->tb && span->pc == s->pc && tb_matches(span->tb, s)) {
+        return span->tb;
+    }
+
+    phys_pc = get_page_addr_code(cpu_env(cpu), s->pc);
     if (phys_pc == -1) {
         return NULL;
     }
